@@ -1,0 +1,518 @@
+# -*- coding: utf-8 -*-
+"""Streamlit Community Cloud 入口：暗黑响应式看板 + Plotly 分时/日K + 持仓录入 +
+做T账本 + APScheduler 后台巡检。状态由 bot.StateStore 持久化，无绝对路径。"""
+from __future__ import annotations
+import datetime as dt, html, threading
+import plotly.graph_objects as go
+import streamlit as st
+from plotly.subplots import make_subplots
+import bot
+import signal_rules as rules
+
+CN_TZ = dt.timezone(dt.timedelta(hours=8))
+st.set_page_config(page_title="ETF 智能监控台", page_icon="📡", layout="wide",
+                   initial_sidebar_state="collapsed")
+
+CSS = """<style>
+:root{--bg:#0A0D13;--panel:#11151D;--panel2:#151A24;--line:#1E2430;--txt:#E8ECF4;
+--muted:#8B93A7;--red:#FF5C5C;--green:#22C58B;--gold:#FFC94D;--blue:#5B8CFF}
+html,body,.stApp{background:var(--bg)!important;color:var(--txt)!important}
+[data-testid="stHeader"]{background:transparent!important}[data-testid="stToolbar"]{display:none!important}
+.main .block-container{max-width:1180px;padding:18px 20px 60px}
+h1,h2,h3,h4,p,div,span,label{color:var(--txt)}
+.brand{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+.brand h1{font-size:22px;font-weight:650;margin:0}.brand .sub{font-size:12px;color:var(--muted);letter-spacing:1.5px}
+.badges{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 22px}
+.badge{font-size:11px;padding:5px 11px;border:1px solid var(--line);border-radius:999px;
+color:var(--muted);background:var(--panel)}.badge b{color:var(--txt);font-weight:550}
+.badge.on{border-color:rgba(34,197,139,.5);color:var(--green)}
+.badge.off{border-color:rgba(255,92,92,.45);color:var(--red)}
+.section{font-size:11px;letter-spacing:2px;color:var(--muted);margin:28px 0 12px;
+border-left:2px solid var(--gold);padding-left:10px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-height:104px}
+.stat .label{font-size:11px;color:var(--muted);margin-bottom:10px}
+.stat .value{font-size:26px;font-weight:600;line-height:1.15;font-variant-numeric:tabular-nums}
+.stat .sub{font-size:11px;color:var(--muted);margin-top:7px}
+.up{color:var(--red)!important}.down{color:var(--green)!important}.flat{color:var(--txt)!important}.gold{color:var(--gold)!important}
+.pnl{background:linear-gradient(135deg,#151A24,#10141C);border:1px solid var(--line);
+border-radius:14px;padding:20px 22px;margin:12px 0 4px}
+.pnl .label{font-size:11px;color:var(--muted);letter-spacing:1px}
+.pnl .value{font-size:38px;font-weight:650;margin:6px 0 2px;font-variant-numeric:tabular-nums}
+.pnl .sub{font-size:13px;color:var(--muted)}
+.levels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+.level{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 16px}
+.level .k{font-size:11px;color:var(--muted)}.level .v{font-size:18px;font-weight:600;margin-top:6px}
+.chart-hint{font-size:11px;color:var(--muted);margin:6px 0 2px}
+.news{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 16px;
+margin-bottom:9px;font-size:13px;line-height:1.6}.news .t{color:var(--muted);font-size:11px;margin-right:8px}
+.logs{font-size:12px;color:var(--muted);line-height:1.9}.logs b{color:var(--txt);font-weight:500}
+.note{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 16px;
+font-size:12px;color:var(--muted);line-height:1.85;margin-top:10px}
+.foot{color:#4E5566;font-size:11px;text-align:center;margin-top:44px;line-height:1.8}
+div[data-testid="stFormSubmitButton"]>button,div[data-testid="stButton"]>button{
+background:var(--panel2)!important;border:1px solid var(--line)!important;color:var(--txt)!important;border-radius:8px!important}
+@media (max-width:820px){.grid{grid-template-columns:repeat(2,1fr);gap:10px}
+.levels{grid-template-columns:1fr}.stat{min-height:92px;padding:13px}.stat .value{font-size:21px}
+.pnl .value{font-size:31px}.main .block-container{padding:12px 12px 48px}.brand h1{font-size:19px}}
+</style>"""
+st.markdown(CSS, unsafe_allow_html=True)
+
+def _kw(widget):
+    try:
+        import inspect
+        if "width" in inspect.signature(widget).parameters:
+            return {"width": "stretch"}
+    except Exception:
+        pass
+    return {"use_container_width": True}
+
+_btn = lambda: _kw(st.button)
+_sub = lambda: _kw(st.form_submit_button)
+_cht = lambda: _kw(st.plotly_chart)
+esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+def tone(v):
+    try:
+        x = float(v)
+    except Exception:
+        return "flat"
+    return "up" if x > 0 else "down" if x < 0 else "flat"
+def fm(v):
+    try:
+        return "{:,.2f}".format(float(v))
+    except Exception:
+        return "--"
+def fp(v):
+    try:
+        return "%+.2f%%" % float(v)
+    except Exception:
+        return "--"
+
+PLOT_CONFIG = {"displayModeBar": True, "scrollZoom": True, "responsive": True,
+               "displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"]}
+BG, GRID, TXT, MUTED = "#0A0D13", "#1E2430", "#E8ECF4", "#8B93A7"
+RED, GREEN, GOLD, BLUE = "#FF5C5C", "#22C58B", "#FFC94D", "#5B8CFF"
+
+def _style(fig, h, left, right=""):
+    fig.update_layout(template="plotly_dark", paper_bgcolor=BG, plot_bgcolor=BG,
+        font=dict(family="system-ui, sans-serif", color=TXT, size=11), height=h,
+        margin=dict(l=6, r=12, t=44, b=6), hovermode="x unified",
+        hoverlabel=dict(bgcolor="#151A24", bordercolor=GRID, font=dict(color=TXT, size=11)),
+        dragmode="pan", showlegend=True, bargap=0.25, xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0,
+                    bgcolor="rgba(0,0,0,0)", font=dict(size=10), itemclick=False, itemdoubleclick=False))
+    fig.add_annotation(xref="paper", yref="paper", x=0, y=1.06, text=left, showarrow=False,
+                       font=dict(size=10, color=MUTED), xanchor="left")
+    if right:
+        fig.add_annotation(xref="paper", yref="paper", x=1, y=1.06, text=right, showarrow=False,
+                           font=dict(size=10, color=MUTED), xanchor="right")
+
+def _axes(fig, xs):
+    c = dict(showgrid=True, gridcolor=GRID, gridwidth=1, zeroline=False, linecolor=GRID,
+             tickfont=dict(color=MUTED, size=10), showline=True, linewidth=1, nticks=8)
+    cat = dict(type="category", categoryorder="array", categoryarray=xs)
+    for r in (1, 2):
+        fig.update_xaxes(**cat, **c, row=r, col=1)
+        fig.update_yaxes(showgrid=True, gridcolor=GRID, gridwidth=1, zeroline=False,
+                         linecolor=GRID, tickfont=dict(color=MUTED, size=10), row=r, col=1)
+
+def _near(xs, hhmm):
+    try:
+        target = int(str(hhmm)[:2]) * 60 + int(str(hhmm)[3:5])
+    except Exception:
+        return None
+    best, idx = 10 ** 9, None
+    for i, t in enumerate(xs):
+        try:
+            d = abs(int(str(t)[:2]) * 60 + int(str(t)[3:5]) - target)
+        except Exception:
+            continue
+        if d < best:
+            best, idx = d, i
+    return idx
+
+def _marks(state, today):
+    out = []
+    log = state.get("signal_log") or []
+    if not isinstance(log, list):
+        return out
+    for i in log:
+        if not isinstance(i, dict) or i.get("date") != today:
+            continue
+        at, t = str(i.get("at") or ""), str(i.get("type") or "")
+        if len(at) < 16 or t not in ("buy_point", "take_profit", "stop_loss", "t_sell", "t_buy"):
+            continue
+        out.append({"time": at[11:16], "type": t, "label": rules.SIGNAL_LABELS.get(t, t),
+                    "price": i.get("price"), "buy": t in ("buy_point", "t_buy")})
+    return out[-30:]
+
+def build_intraday(minutes, state, today):
+    rows = (minutes or {}).get("rows") or []
+    if len(rows) < 2:
+        return None
+    xs = [r.get("time") for r in rows]
+    p = [bot.safe_float(r.get("price")) for r in rows]
+    v = bot.normalize_volumes(rows)
+    w, sp, sv = [], 0.0, 0.0
+    for a, b in zip(p, v):
+        sp += a * b
+        sv += b
+        w.append(sp / sv if sv > 0 else a)
+    colors = [RED if i == 0 or p[i] >= p[i - 1] else GREEN for i in range(len(p))]
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06,
+                        row_heights=[0.72, 0.28])
+    fig.add_trace(go.Scatter(x=xs, y=p, name="价格", mode="lines",
+                             line=dict(color="#F2F5FA", width=1.7)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=xs, y=w, name="VWAP 均价", mode="lines",
+                             line=dict(color=GOLD, width=1.6)), row=1, col=1)
+    fig.add_trace(go.Bar(x=xs, y=v, name="成交量",
+                         marker=dict(color=colors, line=dict(width=0))), row=2, col=1)
+    bx, by, sx, sy = [], [], [], []
+    for mk in _marks(state, today):
+        i = _near(xs, mk["time"])
+        if i is None:
+            continue
+        y = bot.safe_float(mk.get("price")) or p[i]
+        (bx if mk["buy"] else sx).append(xs[i])
+        (by if mk["buy"] else sy).append(y)
+    if bx:
+        fig.add_trace(go.Scatter(x=bx, y=by, name="买点/低吸", mode="markers",
+            marker=dict(symbol="triangle-up", size=15, color=RED,
+                        line=dict(color="#FFF", width=1))), row=1, col=1)
+    if sx:
+        fig.add_trace(go.Scatter(x=sx, y=sy, name="卖点/高抛", mode="markers",
+            marker=dict(symbol="triangle-down", size=15, color=GREEN,
+                        line=dict(color="#FFF", width=1))), row=1, col=1)
+    _axes(fig, xs)
+    _style(fig, 450, "分时 · 白线价格 / 黄线 VWAP", "共 %d 条 · 双指缩放" % len(rows))
+    return fig
+
+def _ma(vals, n):
+    out, s = [None] * len(vals), 0.0
+    for i, v in enumerate(vals):
+        s += v
+        if i >= n:
+            s -= vals[i - n]
+        if i >= n - 1:
+            out[i] = s / n
+    return out
+
+def build_daily(bars):
+    if not bars or len(bars) < 2:
+        return None
+    xs = [str(b.get("date"))[-5:] for b in bars]
+    o = [bot.safe_float(b.get("open")) for b in bars]
+    h = [bot.safe_float(b.get("high")) for b in bars]
+    l = [bot.safe_float(b.get("low")) for b in bars]
+    c = [bot.safe_float(b.get("close")) for b in bars]
+    v = [bot.safe_float(b.get("volume")) for b in bars]
+    colors = [RED if c[i] >= o[i] else GREEN for i in range(len(bars))]
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06,
+                        row_heights=[0.72, 0.28])
+    fig.add_trace(go.Candlestick(x=xs, open=o, high=h, low=l, close=c, name="日K",
+        increasing=dict(line=dict(color=RED, width=1), fillcolor=RED),
+        decreasing=dict(line=dict(color=GREEN, width=1), fillcolor=GREEN),
+        whiskerwidth=0.4), row=1, col=1)
+    for n, col in ((5, GOLD), (10, BLUE), (20, "#C08CFF")):
+        fig.add_trace(go.Scatter(x=xs, y=_ma(c, n), name="MA%d" % n, mode="lines",
+                                 line=dict(color=col, width=1.3), connectgaps=True), row=1, col=1)
+    fig.add_trace(go.Bar(x=xs, y=v, name="成交量",
+                         marker=dict(color=colors, line=dict(width=0))), row=2, col=1)
+    _axes(fig, xs)
+    _style(fig, 470, "日K · MA5 / MA10 / MA20", "近 %d 个交易日 · 双指缩放" % len(bars))
+    return fig
+
+def summarize_ledger(entries, base_qty, base_cost, fee=12.0):
+    sell, buy, rounds = [], [], []
+    gross = ftot = 0.0
+    for e in (entries or []):
+        if not isinstance(e, dict) or e.get("settled"):
+            continue
+        q, p = int(bot.safe_float(e.get("qty"))), bot.safe_float(e.get("price"))
+        if q <= 0 or p <= 0:
+            continue
+        rec = {"qty": q, "price": p}
+        (sell if str(e.get("side") or "") in ("高抛", "sell", "t_sell") else buy).append(rec)
+    def pair(q):
+        nonlocal gross, ftot
+        n = min(q, sell[0]["qty"], buy[0]["qty"])
+        d = (sell[0]["price"] - buy[0]["price"]) * n
+        gross += d
+        ftot += fee
+        rounds.append({"qty": n, "sell": sell[0]["price"], "buy": buy[0]["price"],
+                       "gross": round(d, 2), "net": round(d - fee, 2)})
+        sell[0]["qty"] -= n
+        buy[0]["qty"] -= n
+        if sell[0]["qty"] <= 0:
+            sell.pop(0)
+        if buy[0]["qty"] <= 0:
+            buy.pop(0)
+        return q - n
+    while sell and buy:
+        pair(min(sell[0]["qty"], buy[0]["qty"]))
+    net = gross - ftot
+    bq, bc = int(bot.safe_float(base_qty)), bot.safe_float(base_cost)
+    return {"rounds": rounds, "gross": round(gross, 2), "fee": round(ftot, 2),
+            "net": round(net, 2),
+            "new_cost": round(max(0.0001, (bc * bq - net) / bq) if bq > 0 else bc, 4),
+            "pending_sell": sell, "pending_buy": buy}
+
+@st.cache_resource(show_spinner=False)
+def _engine():
+    c = bot.load_config()
+    s = bot.start_scheduler(c)
+    try:
+        hb = bot.StateStore(c).get("heartbeat", {}) or {}
+        last = hb.get("at") if isinstance(hb, dict) else None
+        stale = True
+        if last:
+            try:
+                t = dt.datetime.strptime(str(last), "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
+                stale = (dt.datetime.now(CN_TZ) - t).total_seconds() > 600
+            except Exception:
+                pass
+        if stale:
+            threading.Thread(target=lambda: bot.run_once(cfg=c, trigger="wakeup"), daemon=True).start()
+    except Exception:
+        pass
+    return {"scheduler": s is not None, "at": bot.iso_cn()}
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _market(symbol):
+    c = bot.load_config()
+    out = []
+    for fn in (bot.fetch_snapshot, bot.fetch_minutes, bot.fetch_daily, bot.fetch_aux):
+        try:
+            out.append(fn(c))
+        except Exception:
+            out.append(None)
+    return (out[0] or {}, out[1] or {"rows": [], "vwap": None},
+            out[2] or [], out[3] or {"sox_change": None, "news": [], "stale": True})
+
+cfg = bot.load_config()
+store = bot.StateStore(cfg)
+state = store.snapshot() or {}
+today = rules.today_key()
+pos = state.get("position") or {}
+pos = pos if isinstance(pos, dict) else {}
+qty, cost, cash = int(bot.safe_float(pos.get("qty"))), bot.safe_float(pos.get("cost")), bot.safe_float(pos.get("cash"))
+eng = _engine()
+snap, minutes, bars, aux = _market(str(cfg.get("symbol")))
+if not snap:
+    cached = state.get("last_snapshot") or {}
+    if isinstance(cached, dict) and cached.get("price"):
+        snap = dict(cached, stale=True)
+price = bot.safe_float(snap.get("price"))
+pct = bot.safe_float(snap.get("pct"))
+vwap = bot.safe_float((minutes or {}).get("vwap")) or bot._vwap_from_snapshot(snap) or price
+pnl = (price - cost) * qty if qty > 0 and cost > 0 and price > 0 else 0.0
+pp = (price / cost - 1) * 100 if qty > 0 and cost > 0 and price > 0 else None
+tp, sl = float(cfg.get("take_profit_pct", 3)), float(cfg.get("stop_loss_pct", -2))
+tp_price, sl_price = (cost * (1 + tp / 100) if cost else None), (cost * (1 + sl / 100) if cost else None)
+to_tp = (tp_price / price - 1) * 100 if tp_price and price else None
+to_sl = (sl_price / price - 1) * 100 if sl_price and price else None
+ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg, rules.decide_phase(state, cfg))
+ruled = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg, pnl_pct=pp)
+
+st.markdown('<div class="brand"><h1>ETF 智能监控台</h1><span class="sub">%s · %s · @YHX Design</span></div>'
+            % (esc(cfg.get("symbol")), esc(cfg.get("symbol_name"))), unsafe_allow_html=True)
+trade_ok, trade_why = rules.in_monitor_window(cfg)
+hb = state.get("heartbeat") or {}
+cloud = bool(cfg.get("supabase_url") and cfg.get("supabase_key"))
+send = bool(cfg.get("sendkey")) and not str(cfg.get("sendkey")).startswith("YOUR_")
+badges = [("on" if trade_ok else "off", "交易时段 <b>%s</b>" % ("在线" if trade_ok else esc(trade_why))),
+          ("on" if eng["scheduler"] else "off", "后台监控 <b>%s</b>" % ("运行中" if eng["scheduler"] else "降级唤醒")),
+          ("on" if cloud else "off", "云端数据库 <b>%s</b>" % ("Supabase" if cloud else "本地 JSON")),
+          ("on" if send else "off", "微信推送 <b>%s</b>" % ("已配置" if send else "未配置")),
+          ("", "心跳 <b>%s</b>" % esc((hb.get("at") if isinstance(hb, dict) else "") or "—")[-8:])]
+st.markdown('<div class="badges">%s</div>' % "".join(
+    '<span class="badge %s">%s</span>' % (c, t) for c, t in badges), unsafe_allow_html=True)
+c1, c2, _ = st.columns([1, 1, 4])
+with c1:
+    if st.button("🔄 刷新行情", **_btn()):
+        st.cache_data.clear()
+        st.rerun()
+with c2:
+    if st.button("⚡ 立即巡检", **_btn()):
+        try:
+            r = bot.run_once(cfg=cfg, force=True, trigger="manual")
+            if r.get("ok"):
+                st.success("巡检完成，推送 %d 条信号"
+                           % len([x for x in r.get("signals", []) if x.get("pushed")]))
+            else:
+                st.error("巡检异常已兜底：" + esc(r.get("error")))
+        except Exception as e:
+            st.error("巡检失败：" + esc(e))
+st.caption("⚡ 立即巡检会忽略交易时段并可能真实推送微信；行情缓存 60 秒，点刷新可强制更新。")
+
+st.markdown('<div class="section">01 / 行情看板</div>', unsafe_allow_html=True)
+cards = [("现价", "%.4f" % price if price else "—", tone(pct),
+          esc(cfg.get("symbol")) + (" · 缓存快照" if snap.get("stale") else " · " + esc(snap.get("source") or "—"))),
+         ("涨跌幅", fp(pct), tone(pct), "昨收 %.4f" % bot.safe_float(snap.get("pre_close"))),
+         ("VWAP 均价", "%.4f" % vwap if vwap else "—", "gold",
+          "偏离 %s" % fp((price / vwap - 1) * 100 if vwap else None)),
+         ("数据源", esc(snap.get("source") or "离线"), "flat",
+          "分钟 %d 条 · 日K %d 条" % (len((minutes or {}).get("rows") or []), len(bars)))]
+st.markdown('<div class="grid">%s</div>' % "".join(
+    '<div class="stat"><div class="label">%s</div><div class="value %s">%s</div><div class="sub">%s</div></div>'
+    % (esc(k), c, esc(v), esc(s)) for k, v, c, s in cards), unsafe_allow_html=True)
+st.markdown('<div class="pnl"><div class="label">当前浮动盈亏 · 底仓 %s 份 × 成本 %.4f</div>'
+            '<div class="value %s">%s 元</div><div class="sub">%s ｜ 可用资金 %s 元</div></div>'
+            % (format(qty, ","), cost, tone(pnl), ("+" if pnl > 0 else "") + fm(pnl),
+               fp(pp) if pp is not None else "未录入持仓", fm(cash)), unsafe_allow_html=True)
+st.markdown('<div class="levels"><div class="level"><div class="k">距止盈线 %+.1f%%（%.4f）</div>'
+            '<div class="v up">%s</div></div><div class="level"><div class="k">距止损线 %+.1f%%（%.4f）</div>'
+            '<div class="v down">%s</div></div></div>'
+            % (tp, tp_price or 0, ("还需 " + fp(to_tp)) if to_tp is not None else "未录入成本",
+               sl, sl_price or 0, ("尚有 " + fp(to_sl)) if to_sl is not None else "未录入成本"),
+            unsafe_allow_html=True)
+
+st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
+st.markdown('<div class="chart-hint">上图：分时价格（白）/ VWAP 均价（黄）/ 分钟量（红涨绿跌）/ '
+            '今日买卖点旗标　·　下图：日K（红涨绿跌）+ MA5/10/20 + 量柱</div>', unsafe_allow_html=True)
+fi = build_intraday(minutes, state, today)
+if fi is not None:
+    st.plotly_chart(fi, config=PLOT_CONFIG, **_cht())
+else:
+    st.info("分时数据暂不可用（非交易时段或行情接口降级），其余功能不受影响。")
+fd = build_daily(bars)
+if fd is not None:
+    st.plotly_chart(fd, config=PLOT_CONFIG, **_cht())
+else:
+    st.info("日K 数据暂不可用，程序已降级运行，不会崩溃。")
+st.caption("📌 手机双指缩放 / 拖动查看细节，双击复位；红色 ▲ 买点·低吸，绿色 ▼ 卖点·高抛。")
+
+st.markdown('<div class="section">03 / 持仓与资金（保存即持久化）</div>', unsafe_allow_html=True)
+with st.form("position_form", border=False):
+    a, b, c = st.columns(3)
+    with a:
+        nq = st.number_input("可用底仓数量（份）", 0, 100_000_000, int(qty), 100, "%d",
+                             help="今日可卖的昨日以前原有底仓；填 0 则禁止一切高抛/卖出提醒")
+    with b:
+        nc = st.number_input("持仓成本价（元）", 0.0, 100000.0, float(cost), 0.001, "%.4f")
+    with c:
+        nk = st.number_input("可用资金（元）", 0.0, 100_000_000.0, float(cash), 1000.0, "%.2f",
+                             help="波段买点用新资金；做T仅限原有底仓，不鼓励加仓")
+    if st.form_submit_button("💾 保存至云端", **_sub()):
+        try:
+            payload = {"qty": int(nq), "cost": float(nc), "cash": float(nk), "updated_at": bot.iso_cn()}
+            ok = store.set("position", payload)
+            qty, cost, cash, pos = int(nq), float(nc), float(nk), payload
+            if ok:
+                st.success("已写入 Supabase，重启 / 重新部署后不会丢失。")
+            else:
+                st.warning("云端不可用，已降级写入 data/state.json；恢复后请重新保存一次。")
+            st.rerun()
+        except Exception as e:
+            st.error("保存失败：" + esc(e))
+
+st.markdown('<div class="section">04 / 做T账本（今日差价精算）</div>', unsafe_allow_html=True)
+ledger = state.get("t_ledger") or []
+ledger = ledger if isinstance(ledger, list) else []
+fee = float(cfg.get("t_fee_fixed", 12))
+sm = summarize_ledger(ledger, qty, cost, fee)
+m1, m2, m3 = st.columns(3)
+m1.metric("已配对回合", len(sm["rounds"]))
+m2.metric("毛差价 / 手续费", "%s / %s 元" % (fm(sm["gross"]), fm(sm["fee"])))
+m3.metric("净差价", "%s 元" % fm(sm["net"]))
+st.caption("每配对回合扣 %.0f 元双边手续费；结算后记录打「已结算」标记，重复点击不会重复下调成本。" % fee)
+with st.form("ledger_form", border=False):
+    d1, d2, d3 = st.columns(3)
+    with d1:
+        side = st.selectbox("动作", ["高抛", "接回"])
+    with d2:
+        eq = st.number_input("份数", 100, 100_000_000, 100, 100, "%d")
+    with d3:
+        ep = st.number_input("成交价（元）", 0.0, 100000.0, float(price or 1.0), 0.001, "%.4f")
+    if st.form_submit_button("➕ 记一笔", **_sub()):
+        ledger.append({"side": side, "qty": int(eq), "price": float(ep),
+                       "at": bot.iso_cn(), "settled": False})
+        store.set("t_ledger", ledger)
+        st.success("已记录，净差价已更新。")
+        st.rerun()
+if ledger:
+    st.markdown("".join(
+        '<div class="logs"><b>%s</b> · %s %s 份 @ %.4f <span style="color:%s">%s</span></div>'
+        % (esc(str(e.get("at", ""))[5:19]), esc(e.get("side", "")),
+           format(int(bot.safe_float(e.get("qty"))), ","), bot.safe_float(e.get("price")),
+           GREEN if e.get("settled") else MUTED, "已结算" if e.get("settled") else "待结算")
+        for e in ledger[-8:]), unsafe_allow_html=True)
+else:
+    st.caption("今天还没有做T记录。")
+b1, b2, b3 = st.columns([1, 1, 2])
+with b1:
+    if st.button("✅ 一键结算并摊薄成本", **_btn()):
+        if not sm["rounds"]:
+            st.warning("暂无可配对的回合，成本未改动。")
+        elif qty <= 0 or cost <= 0:
+            st.warning("请先录入底仓数量与成本价。")
+        else:
+            try:
+                nc2 = sm["new_cost"]
+                store.set("position", {"qty": qty, "cost": nc2, "cash": cash, "updated_at": bot.iso_cn()})
+                store.set("t_ledger", [dict(e, settled=True) for e in ledger])
+                st.success("已结算：净差价 %s 元，底仓成本 %.4f → %.4f" % (fm(sm["net"]), cost, nc2))
+                st.rerun()
+            except Exception as e:
+                st.error("结算失败：" + esc(e))
+with b2:
+    if st.button("🗑 清空今日账本", **_btn()):
+        store.set("t_ledger", [])
+        st.success("账本已清空。")
+        st.rerun()
+with b3:
+    st.caption("⚠️ 提示：今日买入的份额需 T+1 冻结，请卖出原有底仓平T；"
+               "仅限动用昨日以前的原有底仓，不得用新资金盲目加仓。")
+
+st.markdown('<div class="section">05 / 资讯与外围</div>', unsafe_allow_html=True)
+sox = (aux or {}).get("sox_change")
+st.markdown('<div class="stat" style="min-height:auto;margin-bottom:12px;">'
+            '<div class="label">隔夜费城半导体指数 SOX</div><div class="value %s">%s</div>'
+            '<div class="sub">新浪 / akshare（不可用时显示 —，不影响监控）</div></div>'
+            % (tone(sox), fp(sox) if sox is not None else "—"), unsafe_allow_html=True)
+news = (aux or {}).get("news") or []
+if news:
+    for n in news[:2]:
+        st.markdown('<div class="news"><span class="t">%s</span>%s</div>'
+                    % (esc(n.get("time", "")), esc(n.get("title", ""))), unsafe_allow_html=True)
+else:
+    st.caption("资讯接口暂不可用，请人工看盘。")
+
+st.markdown('<div class="section">06 / 规则状态与监控日志</div>', unsafe_allow_html=True)
+st.markdown('<div class="stat" style="min-height:auto;">'
+            '<div class="label">🛡️ 绝对防线：止盈止损（清仓）永远大于做T（滚动）</div>'
+            '<div class="value %s" style="font-size:20px;">%s</div>'
+            '<div class="sub">安全区间 %+.1f%% ~ %+.1f%%（开区间）之外一律静默；'
+            '当日已触发任一波段信号则全天禁用做T</div></div>'
+            % ("up" if ruled["safe_zone"] else "down",
+               "允许做T" if ruled["safe_zone"] else "禁止做T", sl, tp), unsafe_allow_html=True)
+for line in rules.describe(state, cfg, pnl_pct=pp):
+    st.markdown('<div class="logs">· %s</div>' % esc(line), unsafe_allow_html=True)
+last = state.get("last_check") or {}
+if isinstance(last, dict) and last.get("at"):
+    st.markdown('<div class="note"><b>上次巡检 %s</b> ｜ 现价 %s ｜ 阶段 %s ｜ 源 %s<br>%s</div>'
+                % (esc(last.get("at")), esc(last.get("price")), esc(last.get("phase")),
+                   esc(last.get("source")), "<br>".join(esc(x) for x in (last.get("notes") or [])[:6])),
+                unsafe_allow_html=True)
+notes = list(ev["notes"]) + list(ruled["notes"])
+if notes:
+    st.markdown('<div class="note">%s</div>' % "<br>".join("· " + esc(n) for n in notes[:10]),
+                unsafe_allow_html=True)
+logs = state.get("signal_log") or []
+if isinstance(logs, list) and logs:
+    st.markdown("".join('<div class="logs"><b>%s</b> · %s · 现价 %s</div>'
+                        % (esc(str(x.get("at", ""))[5:19]),
+                           esc(rules.SIGNAL_LABELS.get(x.get("type"), x.get("type"))),
+                           esc(x.get("price")))
+                        for x in reversed([i for i in logs if isinstance(i, dict)])[:6]),
+                unsafe_allow_html=True)
+else:
+    st.caption("暂无信号记录。触发止盈 / 止损 / 买点 / 做T后会显示在这里。")
+st.markdown('<div class="foot">波段窗口 %s-%s ｜ 做T首动作 %s-%s ｜ 闭环 %s-%s ｜ 冷却 %s 分钟 ｜ 巡检 %s 秒<br>'
+            '状态：Supabase REST（优先）/ data/state.json（降级）｜ 凭据：Streamlit Secrets 或环境变量<br>'
+            '程序信号仅为量化提示，非投资建议；差价按回归 VWAP / 首动作价估算，不构成成交保证。</div>'
+            % (esc(cfg.get("band_signal_open")), esc(cfg.get("band_signal_close")),
+               esc(cfg.get("t_first_start")), esc(cfg.get("t_first_end")),
+               esc(cfg.get("t_close_start")), esc(cfg.get("t_close_end")),
+               esc(cfg.get("cooldown_minutes")), esc(cfg.get("check_interval_seconds"))),
+            unsafe_allow_html=True)
