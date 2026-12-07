@@ -8,10 +8,12 @@ import streamlit as st
 from plotly.subplots import make_subplots
 import bot
 import signal_rules as rules
+from streamlit_autorefresh import st_autorefresh
 
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
 st.set_page_config(page_title="ETF 智能监控台", page_icon="📡", layout="wide",
                    initial_sidebar_state="collapsed")
+st_autorefresh(interval=3000, limit=None, key="realtime_refresh")
 
 CSS = """<style>
 :root{--bg:#0A0D13;--panel:#11151D;--panel2:#151A24;--line:#1E2430;--txt:#E8ECF4;
