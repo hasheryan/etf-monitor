@@ -440,7 +440,8 @@ mctx = dict(mctx, macro_risk=macro)
 ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg,
                   rules.decide_phase(state, cfg), market_context=mctx)
 ruled = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg,
-                          pnl_pct=pp, market_context=mctx)   # 后台计算，前端不展示
+                          pnl_pct=pp, market_context=mctx,
+                          session={"snap": snap, "minutes": minutes, "position": pos})  # 后台计算，前端不展示
 
 st.markdown('<div class="brand"><h1>ETF 智能监控台</h1><span class="sub">%s · %s · @YHX Design</span></div>'
             % (esc(cfg.get("symbol")), esc(cfg.get("symbol_name"))), unsafe_allow_html=True)
@@ -453,6 +454,12 @@ conn_html = ('<div class="conn %s"><span class="pulse"></span><div class="conn-t
     "● 数据库连接正常 · 持仓已云端持久化" if db_ok else "● 数据库未连接 · 持仓可能丢失",
     esc(db_msg), esc(read_src))
 st.markdown(conn_html, unsafe_allow_html=True)
+if not db_ok:
+    _override = bot._secret("SUPABASE_KEY", "SUPABASE_ANON_KEY")
+    st.caption("🔑 自检 · 当前生效 KEY：" + (store._key_hint() if hasattr(store, "_key_hint") else "未知")
+               + ("　｜ ⚠️ 检测到 Streamlit Secrets / 环境变量里的 SUPABASE_KEY，"
+                  "它会覆盖 config.json；请改 Secrets 后 Reboot App" if _override
+                  else "　｜ 未检测到 Secrets 覆盖，改 config.json 即可"))
 
 # ── 顶部「市场场景」显眼状态栏（红=上涨期 / 绿=下跌期 / 灰=震荡期） ──
 ex = reg.get("exhaustion") if isinstance(reg.get("exhaustion"), dict) else {}
@@ -500,8 +507,17 @@ with c2:
         try:
             r = bot.run_once(cfg=cfg, force=True, trigger="manual")
             if r.get("ok"):
-                st.success("巡检完成，推送 %d 条信号"
-                           % len([x for x in r.get("signals", []) if x.get("pushed")]))
+                _m = r.get("macro") or {}
+                _sc = _m.get("score")
+                if isinstance(_sc, (int, float)):
+                    _mtxt = "情绪 %+.2f（%s，%d 条新闻）" % (
+                        _sc, esc(str(_m.get("engine") or "—")),
+                        int(bot.safe_float(_m.get("news_count"))))
+                else:
+                    _mtxt = "情绪扫描未生成：" + esc(str(
+                        _m.get("scan_reason") or "本轮未执行到扫描（行情接口可能全挂）")[:100])
+                st.success("巡检完成，推送 %d 条信号 ｜ " % len(
+                    [x for x in r.get("signals", []) if x.get("pushed")]) + _mtxt)
             else:
                 st.error("巡检异常已兜底：" + esc(r.get("error")))
         except Exception as e:
@@ -589,7 +605,7 @@ if isinstance(_mv, (int, float)):
         " · 含新闻联播" if macro.get("cctv") else "", esc(str(_ms.get("at") or "—")[-8:]))
     _sent_cls = "down" if _mv < 0 else "up"
 else:
-    _sent_txt = "情绪评分暂不可用（%s）· 等待后台扫描" % esc(macro.get("engine") or "—")
+    _sent_txt = "情绪评分暂不可用（%s）· 点上方「⚡ 立即巡检」生成（后台每 30 分钟自动扫描）" % esc(macro.get("engine") or "—")
     _sent_cls = "flat"
 _daily_txt = "盘前日报 %s · 阈值 情绪 %+.2f / 当日跌幅 %+.1f%%" % (
     esc(str(_md.get("at") or "未生成")[:16]),

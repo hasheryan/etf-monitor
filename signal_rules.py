@@ -2,9 +2,16 @@
 """信号互斥 / 做T时间铁律 / 止盈止损绝对防线 / 方向闸门（纯规则层，仅标准库）。
 
 优先级：P0 止盈止损清仓 > 做T；P0.5 资金流否决 + 日线方向过滤（v3 新增）；
-P0.4 宏观与新闻风控双刹车（v6）；P1 安全区间开区间；P2 当日任一波段信号全天禁做T；
+P0.4 宏观与新闻风控双刹车（v6）；P0.4-B 买点分级窗口（v7：空仓建仓 / 底仓做T）；
+P0.4-C 单边逼空屏蔽；P1 安全区间开区间；P2 当日任一波段信号全天禁做T；
 P3 单日动作锁；P4 波段窗口 10:00-14:50；P5 做T首动作仅上午、闭环仅下午；
 P6 正T/反T每日各 1 次。状态由调用方以 dict 传入，本模块不读写文件、不联网。
+
+v7 买点分级（严格按「可用底仓数量」分流，两套窗口互斥）：
+  底仓 == 0 → 空仓建仓（只做隔夜）：仅 14:15-14:50，且尾盘需站上当日绝对最低点。
+  底仓 >  0 → 底仓做T（日内闭环）：新发起的正T低吸仅 10:00-11:30；
+               下午「闭环配对接回」属配对必需动作，不算新发起，仍按 P5 放行。
+  指数涨幅 > +3% 且价格一直运行在 VWAP 上方 → 全天屏蔽空仓建仓，防踏空追高。
 
 market_context 由 bot.build_market_context() 传入（已联网取数），本模块只做裁决：
   fundflow_veto    : 主力资金净流出 → 强制静默买点 / 正T低吸
@@ -46,6 +53,22 @@ REGIME_NOTE = ("🎛️ 场景自适应：MA20 连续 3 天向上且收盘在其
                "连续 3 天向下且收盘在其下 = 下跌期（禁止做多、破位零缓冲，仅衰竭豁免可解除封印）；其余 = 震荡期。")
 MACRO_NOTE = ("📰 宏观与新闻风控：akshare 财经新闻/新闻联播 → 大模型情绪评分（-1~+1）；"
               "评分 < -0.8 或当日跌幅超过 5% → 当天强制静默全部买入信号（止损清仓不受影响）。")
+WINDOW_NOTE = ("⏰ 买点分级：底仓=0 仅 14:15-14:50 尾盘建仓（做隔夜）；"
+               "底仓>0 新正T低吸仅 10:00-11:30（日内闭环），下午闭环接回不受此限。")
+SQUEEZE_NOTE = ("🚫 防踏空：指数涨幅 > +3% 且价格一直运行在 VWAP 上方（单边逼空）"
+                "→ 全天静默空仓建仓，避免高位追涨。")
+TAIL_ENTRY_MSG = ("【尾盘建仓】现价%.4f，满足尾盘企稳条件。"
+                  "今日买入需T+1过夜，目标次日早盘冲高止盈，请确认是否买入。")
+T_BUY_CLOSE_MSG = ("【正T低吸】建议买入%s份。⏰ 注意：今日买入的份额T+1冻结，"
+                   "若下午拉升，请务必卖出等量原有底仓完成平T。")
+
+
+def tail_entry_message(price):
+    return TAIL_ENTRY_MSG % _as_float(price)
+
+
+def t_buy_close_message(qty):
+    return T_BUY_CLOSE_MSG % format(int(_as_float(qty)), ",")
 
 
 def now_cn():
@@ -110,6 +133,113 @@ def band_window_ok(cfg, now=None):
     b = _hhmm(cfg.get("band_signal_close", "14:50"))
     m = minutes_of(now)
     return (True, "波段窗口内") if a <= m <= b else (False, "波段窗口之外")
+
+
+# ══════════════════════════════════════════════════════════════════
+# v7：买点分级（空仓建仓 / 底仓做T） + 尾盘企稳 + 防踏空屏蔽
+#     全部纯计算，只依赖调用方以 session / market_context 传入的行情
+# ══════════════════════════════════════════════════════════════════
+def _clock(m):
+    return "%02d:%02d" % (int(m) // 60, int(m) % 60)
+
+
+def position_mode(state, session=None, market_context=None):
+    """可用底仓数量 == 0 → empty（空仓建仓）；> 0 → base（底仓做T）。"""
+    st = state if isinstance(state, dict) else {}
+    se = session if isinstance(session, dict) else {}
+    mc = market_context if isinstance(market_context, dict) else {}
+    pos = st.get("position")
+    pos = pos if isinstance(pos, dict) else {}
+    if isinstance(se.get("position"), dict):
+        pos = se["position"]
+    q = _as_float(pos.get("qty"), 0.0)
+    if q <= 0 and mc.get("position_qty") is not None:
+        q = _as_float(mc.get("position_qty"), 0.0)
+    return "base" if q > 0 else "empty"
+
+
+def entry_window(mode, cfg, now=None):
+    """两套互斥窗口：空仓建仓 14:15-14:50；底仓做T新低吸 10:00-11:30。"""
+    if mode == "empty":
+        a = _hhmm(cfg.get("empty_entry_open", "14:15"))
+        b = _hhmm(cfg.get("empty_entry_close", "14:50"))
+        label = "空仓建仓（波段建仓/只做隔夜）"
+    else:
+        a = _hhmm(cfg.get("t_first_start", "10:00"))
+        b = _hhmm(cfg.get("t_first_end", "11:30"))
+        label = "底仓做T新低吸（日内闭环）"
+    m = minutes_of(now)
+    rng = "%s-%s" % (_clock(a), _clock(b))
+    if a <= m <= b:
+        return True, "%s窗口 %s 内" % (label, rng)
+    return False, "%s仅允许 %s，当前 %s 强制静默" % (label, rng, _clock(m))
+
+
+def session_snapshot(session=None, market_context=None):
+    """从 session={snap, minutes, index_pct?} 提取窗口/逼空判定所需的行情字段。"""
+    se = session if isinstance(session, dict) else {}
+    mc = market_context if isinstance(market_context, dict) else {}
+    snap = se.get("snap") if isinstance(se.get("snap"), dict) else {}
+    mins = se.get("minutes") if isinstance(se.get("minutes"), dict) else {}
+    rows = [r for r in (mins.get("rows") or []) if isinstance(r, dict)]
+    price = _as_float(snap.get("price"), 0.0)
+    vwap = (_as_float(mins.get("vwap")) or _as_float(snap.get("vwap"))
+            or _as_float(mc.get("vwap")) or price)
+    day_low = (_as_float(snap.get("low")) or _as_float(snap.get("day_low"))
+               or _as_float(mc.get("day_low")))
+    if day_low <= 0:
+        lows = [_as_float(r.get("low")) or _as_float(r.get("price")) for r in rows]
+        lows = [x for x in lows if x > 0]
+        day_low = min(lows) if lows else 0.0
+    idx = se.get("index_pct")
+    if idx is None:
+        idx = mc.get("index_pct")
+    if idx is None:
+        idx = snap.get("pct")
+    index_pct = _as_float(idx, 0.0)
+    prices = [_as_float(r.get("price")) for r in rows]
+    prices = [x for x in prices if x > 0]
+    if prices and vwap > 0:
+        above = all(x >= vwap for x in prices) and price >= vwap
+        proxy = False
+    else:
+        above = bool(price > 0 and vwap > 0 and price >= vwap)
+        proxy = True
+    return {"price": price, "vwap": vwap, "day_low": day_low,
+            "index_pct": index_pct, "above_vwap_always": above,
+            "vwap_proxy": proxy, "minute_rows": len(prices)}
+
+
+def squeeze_check(sess, cfg):
+    """指数涨幅 > +3% 且价格一直运行在 VWAP 上方 = 单边逼空，屏蔽空仓建仓。"""
+    s = sess if isinstance(sess, dict) else session_snapshot()
+    thr = _as_float(cfg.get("squeeze_index_pct", 3.0), 3.0)
+    enabled = int(_as_float(cfg.get("squeeze_enabled", 1), 1)) == 1
+    up, above = s["index_pct"] > thr, bool(s["above_vwap_always"])
+    reason = ("指数涨幅 %+.2f%% > +%.1f%% 且价格%s运行在 VWAP %.4f 上方（单边逼空）"
+              % (s["index_pct"], thr, "一直" if not s["vwap_proxy"] else "按现价代理判定",
+                 s["vwap"]))
+    return {"enabled": enabled, "index_pct": s["index_pct"], "threshold": thr,
+            "index_up": up, "above_vwap_always": above,
+            "vwap_proxy": s["vwap_proxy"],
+            "blocked": bool(enabled and up and above), "reason": reason}
+
+
+def tail_confirm(sess, cfg, metrics=None):
+    """尾盘企稳：除基础缩量/不破前低外，现价必须未跌破当日绝对最低点。"""
+    s = sess if isinstance(sess, dict) else session_snapshot()
+    price, low = s["price"], s["day_low"]
+    if price <= 0 or low <= 0:
+        return False, "当日绝对最低点不可得，尾盘确认不通过（保守静默）"
+    if price < low:
+        return False, "现价 %.4f 已跌破当日绝对最低点 %.4f" % (price, low)
+    if int(_as_float(cfg.get("tail_require_above_low", 1), 1)) == 1 and price <= low:
+        return False, "现价 %.4f 正处当日绝对最低点 %.4f，尚未企稳（未站上低点）" % (price, low)
+    m = metrics if isinstance(metrics, dict) else {}
+    for k in ("不破前30分钟低点", "5分钟缩量至50%以下"):
+        if k in m and isinstance(m[k], bool) and not m[k]:
+            return False, "基础条件「%s」未满足，尾盘确认不通过" % k
+    return True, "现价 %.4f 未跌破当日绝对最低点 %.4f，尾盘企稳确认通过" % (price, low)
 
 
 def next_trading_day(date_str, max_span=12):
@@ -356,7 +486,8 @@ def _veto_reason(g):
     return " + ".join(parts) if parts else "方向闸门"
 
 
-def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None, market_context=None):
+def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
+                market_context=None, session=None):
     now = now or now_cn()
     today = today_key(now)
     notes, sent, vetoes = [], _today_signals(state, today), []
@@ -366,6 +497,16 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None, 
     g = direction_gate(market_context, cfg, ph)
     band = [dict(s) for s in (band_signals or []) if isinstance(s, dict)]
     out_t = []
+    # ── v7 买点分级上下文 ──
+    mode = position_mode(state, session, market_context)
+    sess = session_snapshot(session, market_context)
+    sq = squeeze_check(sess, cfg)
+    win_ok, win_why = entry_window(mode, cfg, now)
+    notes.append("买点分级：%s → %s" % (
+        "空仓建仓（底仓=0，只做隔夜）" if mode == "empty" else "底仓做T（底仓>0，日内闭环）",
+        win_why))
+    if sq["blocked"]:
+        notes.append("防踏空屏蔽生效：" + sq["reason"])
 
     # ── P0.5 方向闸门摘要（后台计算，界面可选择性展示） ──
     if g["enabled"]:
@@ -387,6 +528,34 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None, 
         band = kept
     elif g["daily_downweight"]:
         notes.append("P0.5 日线向下（降权模式）：买点缩量门槛已收紧 0.6×，正T低吸利润门槛提高 2×")
+
+    # ── P0.4-B/C 买点分级：空仓建仓窗口 + 尾盘企稳 + 防踏空屏蔽 ──
+    kept = []
+    for s in band:
+        if str(s.get("type")) != "buy_point":
+            kept.append(s)
+            continue
+        if mode != "empty":
+            notes.append("P0.4-B 买点分级：当前底仓 > 0，波段建仓买点不适用（归底仓做T窗口裁决）")
+            vetoes.append({"type": "buy_point", "by": "entry_window",
+                           "reason": "底仓 > 0，仅走底仓做T买点"})
+            continue
+        if not win_ok:
+            notes.append("P0.4-B 空仓建仓强制静默：" + win_why)
+            vetoes.append({"type": "buy_point", "by": "entry_window", "reason": win_why})
+            continue
+        tail_ok, tail_why = tail_confirm(sess, cfg, s.get("metrics"))
+        if not tail_ok:
+            notes.append("P0.4-B 尾盘确认未通过：" + tail_why)
+            vetoes.append({"type": "buy_point", "by": "tail_confirm", "reason": tail_why})
+            continue
+        if sq["blocked"]:
+            notes.append("P0.4-C 单边逼空：空仓建仓全天静默 — " + sq["reason"])
+            vetoes.append({"type": "buy_point", "by": "squeeze_block", "reason": sq["reason"]})
+            continue
+        notes.append("P0.4-B 尾盘建仓放行：" + tail_why + "；" + win_why)
+        kept.append(s)
+    band = kept
 
     # ── P4 波段窗口（v4：强制清仓信号豁免） ──
     ok, why = band_window_ok(cfg, now)
@@ -440,6 +609,19 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None, 
             continue
         is_close_pair = (ph["phase"] == "close" and t == ph["close_action"])
         close_exempt = is_close_pair and not g["block_close"] and not g["macro_brake"]
+        # ── v7 P0.4-B：新发起的正T低吸仅 10:00-11:30；下午闭环配对接回豁免 ──
+        if t == "t_buy" and not is_close_pair:
+            if mode != "base":
+                notes.append("P0.4-B 底仓做T前提不满足：当前底仓数量 == 0，禁止发起正T低吸")
+                vetoes.append({"type": "t_buy", "by": "entry_window",
+                               "reason": "底仓数量 == 0"})
+                continue
+            if not win_ok:
+                notes.append("P0.4-B 底仓做T时间铁律：" + win_why)
+                vetoes.append({"type": "t_buy", "by": "entry_window", "reason": win_why})
+                continue
+        elif t == "t_buy" and is_close_pair:
+            notes.append("P0.4-B 下午闭环接回属配对必需动作，不算「新发起做T低吸」，按 P5 放行")
         if t == "t_buy" and (g["fundflow_veto"] or g["daily_block_long"] or
                              g["regime_block_long"] or g["macro_brake"]) and not close_exempt:
             reason = _veto_reason(g)
@@ -489,7 +671,10 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None, 
                            "exhaustion": g["exhaustion"], "take_profit_pct": g["take_profit_pct"],
                            "macro_brake": g["macro_brake"],
                            "macro_news_brake": g["macro_news_brake"],
-                           "macro_crash_brake": g["macro_crash_brake"]}}
+                           "macro_crash_brake": g["macro_crash_brake"],
+                           "entry_mode": mode, "entry_window_ok": win_ok,
+                           "entry_window_reason": win_why, "tail_day_low": sess["day_low"],
+                           "squeeze_block": sq["blocked"], "index_pct": sq["index_pct"]}}
 
 
 def record_signal(state, sig_type, *, now=None, extra=None):
@@ -540,8 +725,12 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
                  g["regime_label"], _as_float(g["take_profit_pct"], 3.0),
                  "允许买入" if not g["regime_block_long"] else "禁止买入",
                  " · 衰竭豁免已解除封印" if g["exhaustion"] else ""),
+             "⏰ 买点分级：%s → %s" % (
+                 "空仓建仓（底仓=0，只做隔夜）" if position_mode(state) == "empty"
+                 else "底仓做T（底仓>0，日内闭环）",
+                 entry_window(position_mode(state), cfg, now)[1]),
              FUND_VETO_NOTE, DAILY_FILTER_NOTE,
-             REGIME_NOTE, STRUCTURE_NOTE, MACRO_NOTE,
+             REGIME_NOTE, STRUCTURE_NOTE, MACRO_NOTE, WINDOW_NOTE, SQUEEZE_NOTE,
              "波段窗口 %s-%s；做T首动作 %s-%s；闭环 %s-%s" % (
                  cfg.get("band_signal_open", "10:00"), cfg.get("band_signal_close", "14:50"),
                  cfg.get("t_first_start", "10:00"), cfg.get("t_first_end", "11:30"),

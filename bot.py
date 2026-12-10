@@ -85,6 +85,12 @@ DEFAULTS = {
     "market_crash_pct": -5.0,           # 当日跌幅超过此值（更负）→ 强制静默全部买入信号
     "macro_scan_clock": "08:30",        # 盘前宏观扫描时点
     "macro_daily_window_minutes": 90,   # 该时点后 N 分钟内允许补发日报（应对云端休眠）
+    # ── v7 新增：买点分级窗口（空仓建仓 / 底仓做T）+ 尾盘企稳 + 防踏空屏蔽 ──
+    "empty_entry_open": "14:15",        # 空仓建仓（只做隔夜）窗口起点
+    "empty_entry_close": "14:50",       # 空仓建仓窗口终点
+    "tail_require_above_low": 1,        # 1=尾盘需严格站上当日绝对最低点（非正在创新低）
+    "squeeze_enabled": 1,               # 1=启用单边逼空屏蔽
+    "squeeze_index_pct": 3.0,           # 指数涨幅 > +3% 且价格一直在 VWAP 上方 → 屏蔽空仓建仓
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -252,8 +258,44 @@ class StateStore:
         return {str(x["key"]): x.get("payload") for x in (r.json() or [])
                 if isinstance(x, dict) and x.get("key")}
 
+    def _key_hint(self):
+        """只暴露 KEY 的前缀/类型/长度，不泄露密钥，供界面自检「到底用了哪把钥匙」。"""
+        k = self.key or ""
+        if not k:
+            return "未配置"
+        kind = ("publishable 公钥（正确）" if k.startswith("sb_publishable_")
+                else "secret 私钥（请改用公钥）" if k.startswith("sb_secret_")
+                else "旧版 JWT（若已 Rotate 会失效）" if k.startswith("eyJ")
+                else "格式不明（可能复制错字段）")
+        return "%s…（%s，长度 %d）" % (k[:10], kind, len(k))
+
+    def _key_override(self):
+        """Streamlit Secrets / 环境变量会覆盖 config.json，是排查 401 时最容易漏掉的一层。"""
+        return _secret("SUPABASE_KEY", "SUPABASE_ANON_KEY")
+
+    def _explain_http_error(self, r):
+        """把 PostgREST / 网关的原始 JSON 翻译成可操作的中文修复指引。"""
+        code, body = r.status_code, (r.text or "")
+        low = body.lower()
+        src = ("当前 KEY 来自 Streamlit Secrets / 环境变量，会覆盖 config.json，请去 Secrets 里改并 Reboot App"
+               if self._key_override() else "当前 KEY 来自 config.json")
+        if code in (401, 403) and ("invalid api key" in low or "invalid jwt" in low
+                                   or "no api key found" in low or "api key" in low):
+            return ("HTTP %d：API Key 无效（网关直接拒绝，尚未进到数据库，不用再改 SQL）。"
+                    "请到 Supabase → Project Settings → API Keys 复制 anon public / sb_publishable_... 公钥；"
+                    "不要填 sb_secret_ / service_role 私钥；若刚 Rotate 过密钥，旧值立即作废。%s ｜ KEY %s"
+                    % (code, src, self._key_hint()))
+        if code in (401, 403, 42501) or "permission denied" in low or "row-level security" in low:
+            return ("HTTP %d：已连上但数据库权限不足，请在 SQL Editor 重新执行 "
+                    "grant select, insert, update, delete on public.etf_state to anon; "
+                    "及 anon full access 策略。原始：%s" % (code, body[:120]))
+        if code == 404:
+            return ("HTTP 404：表或项目地址不存在，检查 supabase_url 是否为 "
+                    "https://<项目ID>.supabase.co、supabase_table 是否为 etf_state。原始：%s" % body[:120])
+        return "读取 HTTP %s %s ｜ KEY %s" % (code, body[:140], self._key_hint())
+
     def health_check(self, verify_write=True):
-        """真实探测：未配置 / 读失败 / 写被拒（RLS）分别给出具体原因。"""
+        """真实探测：未配置 / KEY 无效 / 读失败 / 写被拒（RLS）分别给出具体原因。"""
         if not self._cloud:
             self.cloud_ok, self.last_error = False, "未配置 Supabase URL / KEY"
             return False, "未配置 Supabase：当前使用本地 JSON，云端休眠重启后持仓会丢失"
@@ -262,7 +304,7 @@ class StateStore:
                              headers=self._hg(), timeout=6)
             if r.status_code not in (200, 206):
                 self.cloud_ok, self.last_error = False, "读取 HTTP %s %s" % (r.status_code, r.text[:140])
-                return False, "Supabase 读取失败：" + self.last_error
+                return False, "Supabase 读取失败：" + self._explain_http_error(r)
         except Exception as e:
             self.cloud_ok, self.last_error = False, str(e)
             return False, "Supabase 连接失败：" + str(e)[:140]
@@ -271,7 +313,9 @@ class StateStore:
                 self._cs("__health__", {"at": iso_cn()})
             except Exception as e:
                 self.cloud_ok, self.last_error = False, str(e)
-                return False, "Supabase 可连但写入被拒（检查 RLS 策略）：" + str(e)[:140]
+                return False, ("Supabase 可连但写入被拒（检查 RLS 策略）：" + str(e)[:140]
+                               + " ｜ 请在 SQL Editor 执行 grant select, insert, update, delete "
+                                 "on public.etf_state to anon; ｜ KEY " + self._key_hint())
         self.cloud_ok, self.last_error = True, ""
         return True, "Supabase 读写正常 · 表 %s" % self.table
 
@@ -1844,6 +1888,8 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
          % (format(q, ","), cost, fmt_money(cash), fmt_money(pnl), fmt_pct(pp) if pp is not None else "—"), "",
          "📰 **辅助**：费半涨跌 %s。[%s]" % (fmt_pct(sox) if sox is not None else "—", nt)]
     if kind == "band":
+        if sig_type == "buy_point" and q <= 0:
+            L += ["", "🚨 " + rules.tail_entry_message(price)]
         sup = safe_float(metrics.get("support"))
         a_stop = safe_float(metrics.get("abs_stop"))
         scene_tp = float(safe_float(metrics.get("take_profit_pct"),
@@ -1902,6 +1948,8 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
         return title, "\n".join(L + ["", "> 以上为程序信号，非投资建议，请人工确认后操作。"])
     is_sell = sig_type == "t_sell"
     q2, amt = int(safe_float(metrics.get("suggest_qty"))), safe_float(metrics.get("amount"))
+    if sig_type == "t_buy":
+        L += ["", rules.t_buy_close_message(q2)]
     gross, net, fee = safe_float(metrics.get("gross")), safe_float(metrics.get("net")), safe_float(metrics.get("fee"), 12) or 12
     dev, trig = safe_float(metrics.get("deviation_pct")), str(metrics.get("trigger_desc") or "")
     close = (phase or metrics.get("t_phase")) == "close"
@@ -2042,7 +2090,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                         "news_brake": macro["news_brake"], "crash_brake": macro["crash_brake"],
                         "brake": macro["brake"], "reason": macro["reason"],
                         "pct": macro.get("pct"), "news_count": macro["news_count"],
-                        "cctv": macro["cctv"]}
+                        "cctv": macro["cctv"], "scan_reason": str(sent.get("reason") or "")[:140],
+                        "scanned": bool(sent.get("items")) or sent.get("score") is not None}
         if macro["brake"]:
             tk, why = g.try_acquire_daily(MACRO_BRAKE_TYPE)
             if tk:
@@ -2096,7 +2145,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         if tick_state != struct0:
             store.set(STRUCTURE_KEY, tick_state)
         r = rules.apply_rules(band_sigs, ev["t_signals"], state, cfg,
-                              pnl_pct=ev["pnl"].get("pnl_pct"), now=now, market_context=mctx)
+                              pnl_pct=ev["pnl"].get("pnl_pct"), now=now, market_context=mctx,
+                              session={"snap": snap, "minutes": minutes, "position": pos})
         res["notes"] = ev["notes"] + snotes + r["notes"]
         res["phase"], res["safe_zone"], res["vetoes"] = r["phase"], r["safe_zone"], r.get("vetoes", [])
         res["messages"].append("规则判定：" + (r["phase_reason"] or ""))
