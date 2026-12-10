@@ -50,6 +50,18 @@ color:var(--muted);background:var(--panel)}.badge b{color:var(--txt);font-weight
 .conn-txt span{font-size:11px;color:var(--muted);line-height:1.5}
 .conn-tag{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;
 padding:4px 10px;white-space:nowrap;background:var(--panel)}
+.regime{display:flex;align-items:center;gap:16px;border-radius:12px;padding:14px 18px;margin:6px 0 12px;border:1px solid}
+.regime.up{background:linear-gradient(90deg,rgba(255,92,92,.14),rgba(255,92,92,.02));border-color:rgba(255,92,92,.45)}
+.regime.down{background:linear-gradient(90deg,rgba(34,197,139,.13),rgba(34,197,139,.02));border-color:rgba(34,197,139,.45)}
+.regime.flat{background:linear-gradient(90deg,rgba(139,147,167,.13),rgba(139,147,167,.02));border-color:rgba(139,147,167,.35)}
+.regime .tag{font-size:13px;font-weight:600;padding:6px 14px;border-radius:999px;white-space:nowrap}
+.regime.up .tag{background:rgba(255,92,92,.18);color:var(--red)}
+.regime.down .tag{background:rgba(34,197,139,.18);color:var(--green)}
+.regime.flat .tag{background:rgba(139,147,167,.18);color:var(--muted)}
+.regime .ritem{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
+.regime .rk{font-size:11px;color:var(--muted)}
+.regime .rv{font-size:14px;font-weight:550}
+.regime .rnote{font-size:11px;color:var(--muted);line-height:1.5}
 .section{font-size:11px;letter-spacing:2px;color:var(--muted);margin:28px 0 12px;
 border-left:2px solid var(--gold);padding-left:10px}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
@@ -84,6 +96,7 @@ background:var(--panel2)!important;border:1px solid var(--line)!important;color:
 div[data-testid="stTabs"] button{font-size:13px!important;font-weight:550!important}
 @media (max-width:820px){.grid{grid-template-columns:repeat(2,1fr);gap:10px}
 .levels,.gate{grid-template-columns:1fr}.g-verdict{justify-content:center}
+.regime{flex-wrap:wrap;gap:10px}.regime .ritem{flex:1 1 42%}
 .stat{min-height:92px;padding:13px}.stat .value{font-size:21px}
 .pnl .value{font-size:31px}.main .block-container{padding:12px 12px 48px}.brand h1{font-size:19px}}
 </style>"""
@@ -360,6 +373,17 @@ def _db_health():
 
 
 @st.cache_data(ttl=60, show_spinner=False)
+def _macro_info():
+    """情绪扫描结果与盘前日报缓存（只读持久化层，不联网、不被 3 秒刷新打爆）。"""
+    try:
+        s = bot.StateStore(bot.load_config())
+        return (s.get(bot.SENTIMENT_KEY, {}) or {},
+                s.get(bot.MACRO_DAILY_KEY, {}) or {})
+    except Exception:
+        return {}, {}
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def _market(symbol):
     """行情缓存 60 秒：页面每 3 秒重绘，但不会每 3 秒打一次接口。"""
     c = bot.load_config()
@@ -396,11 +420,23 @@ pct = bot.safe_float(snap.get("pct"))
 vwap = bot.safe_float((minutes or {}).get("vwap")) or bot._vwap_from_snapshot(snap) or price
 pnl = (price - cost) * qty if qty > 0 and cost > 0 and price > 0 else 0.0
 pp = (price / cost - 1) * 100 if qty > 0 and cost > 0 and price > 0 else None
-tp, sl = float(cfg.get("take_profit_pct", 3)), float(cfg.get("stop_loss_pct", -2))
+reg = (rules.detect_regime(bars, cfg) if cfg.get("regime_enabled", 1) else
+       {"regime": "shock", "label": "震荡期", "allow_buy": True,
+        "take_profit_pct": float(cfg.get("take_profit_pct", 3) or 3),
+        "exhaustion": {"enabled": False}, "reason": "场景自适应未启用，按震荡期执行"})
+sp = bot.build_structure_plan(snap, bars, cfg, pos, regime=reg)
+struct = state.get(bot.STRUCTURE_KEY) or {}
+struct = struct if isinstance(struct, dict) else {}
+tp = float(bot.safe_float(reg.get("take_profit_pct"), float(cfg.get("take_profit_pct", 3) or 3)))
+sl = float(cfg.get("stop_loss_pct", -2))
 tp_price, sl_price = (cost * (1 + tp / 100) if cost else None), (cost * (1 + sl / 100) if cost else None)
 to_tp = (tp_price / price - 1) * 100 if tp_price and price else None
 to_sl = (sl_price / price - 1) * 100 if sl_price and price else None
 mctx = bot.build_market_context(cfg, snap, bars, ff)     # 方向闸门（后台计算）
+mctx = dict(mctx, regime=reg)
+sent_u, daily_u = _macro_info()                          # 情绪扫描 + 盘前日报（缓存）
+macro = bot.build_macro_risk(cfg, snap, sent_u)
+mctx = dict(mctx, macro_risk=macro)
 ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg,
                   rules.decide_phase(state, cfg), market_context=mctx)
 ruled = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg,
@@ -417,6 +453,30 @@ conn_html = ('<div class="conn %s"><span class="pulse"></span><div class="conn-t
     "● 数据库连接正常 · 持仓已云端持久化" if db_ok else "● 数据库未连接 · 持仓可能丢失",
     esc(db_msg), esc(read_src))
 st.markdown(conn_html, unsafe_allow_html=True)
+
+# ── 顶部「市场场景」显眼状态栏（红=上涨期 / 绿=下跌期 / 灰=震荡期） ──
+ex = reg.get("exhaustion") if isinstance(reg.get("exhaustion"), dict) else {}
+scene = reg.get("regime") or "shock"
+scene_cls = {"uptrend": "up", "downtrend": "down", "shock": "flat"}.get(scene, "flat")
+scene_tag = {"uptrend": "📈 上涨期", "downtrend": "📉 下跌期", "shock": "〰 震荡期"}.get(scene, "〰 震荡期")
+allow = bool(reg.get("allow_buy"))
+allow_txt = ("🌟 衰竭豁免 · 允许买入" if ex.get("enabled")
+             else "✅ 允许买入" if allow else "⛔ 禁止买入（右侧防守）")
+allow_color = "var(--green)" if allow else "var(--red)"
+tp_extra = "（上涨期放宽）" if tp > float(cfg.get("take_profit_pct", 3) or 3) else "（标准）"
+ma_txt = "收盘 %s / MA20 %s · MA 连升 %s 天 / 连降 %s 天" % (
+    esc(reg.get("close") or "—"), esc(reg.get("ma20") or "—"),
+    esc(reg.get("ma20_up_days") or 0), esc(reg.get("ma20_down_days") or 0))
+st.markdown('<div class="regime %s"><span class="tag">%s</span>'
+            '<div class="ritem"><span class="rk">当前止盈比例</span><span class="rv">%+.1f%% %s</span></div>'
+            '<div class="ritem"><span class="rk">是否允许买入</span><span class="rv" style="color:%s">%s</span></div>'
+            '<div class="ritem"><span class="rk">MA20 判定</span><span class="rnote">%s</span></div></div>'
+            % (scene_cls, scene_tag, tp, tp_extra, allow_color, allow_txt, ma_txt),
+            unsafe_allow_html=True)
+_st_caption = str(reg.get("reason") or "")
+if ex.get("reason"):
+    _st_caption += " ｜ 衰竭豁免 A/B/C：" + str(ex.get("reason"))
+st.caption(_st_caption[:420])
 
 trade_ok, trade_why = rules.in_monitor_window(cfg)
 hb = state.get("heartbeat") or {}
@@ -506,7 +566,8 @@ if mctx.get("prev_avg"):
 else:
     daily_txt = "昨日均价不可得 · 方向过滤跳过"
 daily_cls = "down" if mctx.get("daily_down") else "up"
-gate_ok = not (mctx.get("fundflow_veto") or mctx.get("daily_block_long"))
+gate_ok = not (mctx.get("fundflow_veto") or mctx.get("daily_block_long")
+               or (reg.get("allow_buy") is False and not ex.get("enabled")))
 gate_txt = "✅ 买点 / 低吸放行" if gate_ok else "⛔ 买点 / 低吸强制静默"
 st.markdown('<div class="gate">'
             '<div class="g-item"><span class="g-k">🛡️ 资金流否决器（东方财富）</span>'
@@ -516,6 +577,77 @@ st.markdown('<div class="gate">'
             '<div class="g-verdict %s">%s</div></div>'
             % (fund_cls, esc(fund_txt), daily_cls, esc(daily_txt),
                "ok" if gate_ok else "bad", esc(gate_txt)), unsafe_allow_html=True)
+
+# ── 宏观与新闻风控状态条（v6：akshare 新闻 + 大模型情绪 + 双刹车 + 盘前日报） ──
+_ms = sent_u if isinstance(sent_u, dict) else {}
+_md = daily_u if isinstance(daily_u, dict) else {}
+_mv = macro.get("score")
+if isinstance(_mv, (int, float)):
+    _sent_txt = "AI 情绪 %+.2f（%s）· %d 条新闻%s · 扫描 %s" % (
+        bot.safe_float(_mv), esc(macro.get("engine") or "—"),
+        int(bot.safe_float(macro.get("news_count"))),
+        " · 含新闻联播" if macro.get("cctv") else "", esc(str(_ms.get("at") or "—")[-8:]))
+    _sent_cls = "down" if _mv < 0 else "up"
+else:
+    _sent_txt = "情绪评分暂不可用（%s）· 等待后台扫描" % esc(macro.get("engine") or "—")
+    _sent_cls = "flat"
+_daily_txt = "盘前日报 %s · 阈值 情绪 %+.2f / 当日跌幅 %+.1f%%" % (
+    esc(str(_md.get("at") or "未生成")[:16]),
+    bot.safe_float(cfg.get("sentiment_block_threshold"), -0.8),
+    bot.safe_float(cfg.get("market_crash_pct"), -5.0))
+if macro.get("brake"):
+    _brake_cls, _gate_cls = "down", "bad"
+    _brake_txt = "⛔ 刹车中：" + esc(macro.get("reason") or "重大利空/市场异常")
+    _verdict = "⛔ 今日静默全部买入"
+else:
+    _brake_cls, _gate_cls = "up", "ok"
+    _brake_txt = "✅ 双刹车未触发"
+    _verdict = "✅ 买入信号按场景执行"
+st.markdown('<div class="gate">'
+            '<div class="g-item"><span class="g-k">📰 宏观与新闻风控（akshare + 大模型情绪）</span>'
+            '<span class="g-v %s">%s</span></div>'
+            '<div class="g-item"><span class="g-k">📅 盘前宏观情绪日报 / 刹车阈值</span>'
+            '<span class="g-v %s">%s ｜ %s</span></div>'
+            '<div class="g-verdict %s">%s</div></div>'
+            % (_sent_cls, _sent_txt, _brake_cls, esc(_brake_txt), _daily_txt,
+               _gate_cls, esc(_verdict)), unsafe_allow_html=True)
+
+# ── 结构止损 + 以损定量状态条 ──
+_s, _p = sp["support"], sp["plan"]
+_pol = sp.get("policy") or {}
+_break_min = reg.get("break_buffer_min")
+_break_min = float(_break_min if _break_min is not None else (cfg.get("break_confirm_minutes", 10) or 10))
+if _s.get("valid"):
+    struct_left = "今低 %s / 昨低 %s 取高者 %.4f · 绝对止损线 %.4f（-%d × %.4f）" % (
+        esc(_s.get("today_low") or "—"), esc(_s.get("prev_low") or "—"),
+        bot.safe_float(_s.get("support")), bot.safe_float(_s.get("abs_stop")),
+        int(bot.safe_float(_s.get("ticks"), 2)), bot.safe_float(_s.get("tick"), 0.001))
+else:
+    struct_left = "结构防线不可得：" + esc(_s.get("reason") or "")
+if _p.get("valid"):
+    struct_mid = "%s(%.0f%%) · 建议买入 %s 元（%s 份整手）· 若破位最大亏损 %s 元 · 理论金额 %s 元" % (
+        str(_pol.get("label") or "半仓"), bot.safe_float(_pol.get("ratio"), 0.5) * 100,
+        fm(_p.get("suggest_amount")), format(int(bot.safe_float(_p.get("suggest_qty"))), ","),
+        fm(_p.get("actual_max_loss")), fm(_p.get("raw_amount")))
+else:
+    struct_mid = "以损定量不可用：" + esc(_p.get("reason") or "")
+_buf_txt = "下跌期零缓冲" if _break_min <= 0 else "%.0f 分钟确认" % _break_min
+if struct.get("active") and not struct.get("closed"):
+    _st_txt = "持仓中 · %s 建仓 · 破位计时 %s · %s" % (
+        esc(struct.get("buy_date") or "—"), esc(struct.get("break_since") or "未破位"), _buf_txt)
+    _st_cls = "bad" if struct.get("break_since") else "ok"
+else:
+    _st_txt, _st_cls = "暂无结构持仓 · " + _buf_txt, "ok"
+st.markdown('<div class="gate">'
+            '<div class="g-item"><span class="g-k">🧱 结构防线（今日低 / 昨日低取高者）</span>'
+            '<span class="g-v">%s</span></div>'
+            '<div class="g-item"><span class="g-k">💵 以损定量仓位精算</span>'
+            '<span class="g-v">%s</span></div>'
+            '<div class="g-verdict %s">%s</div></div>'
+            % (esc(struct_left), esc(struct_mid), _st_cls, esc(_st_txt)), unsafe_allow_html=True)
+if _s.get("stop_override"):
+    st.caption("🌟 【底部衰竭反转信号】止损位已强制设为最近 3 天最低点 %.4f，买入金额已据此重算。绝对底线 %+.1f%% 不受场景影响。"
+               % (bot.safe_float(_s.get("abs_stop")), float(cfg.get("absolute_stop_pct", -3.0) or -3.0)))
 
 st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
 tab1, tab2 = st.tabs(["分时图", "日K图"])
@@ -538,6 +670,21 @@ with tab2:
 st.caption("📌 手机双指缩放 / 拖动查看细节，双击复位；红色 ▲ 买点·低吸，绿色 ▼ 卖点·高抛。")
 
 st.markdown('<div class="section">03 / 持仓与资金（保存即写云端）</div>', unsafe_allow_html=True)
+_pv = sp["plan"]
+st.markdown('<div class="gate">'
+            '<div class="g-item"><span class="g-k">📊 建议仓位策略（按场景与信号动态分配）</span>'
+            '<span class="g-v">当前建议：%s (%.0f%%) · %s · %s</span></div>'
+            '<div class="g-item"><span class="g-k">💵 策略限额 / 最终建议金额</span>'
+            '<span class="g-v">策略限额 %s 元 · 建议买入 %s 元 · 破位最大亏损约 %s 元</span></div>'
+            '<div class="g-verdict %s">%s</div></div>'
+            % (esc(_pol.get("label") or "半仓"), bot.safe_float(_pol.get("ratio"), 0.5) * 100,
+               esc(_pol.get("regime") or "震荡期"), esc(_pol.get("signal") or "缩量买点"),
+               fm(_pv.get("strategy_cap")), fm(_pv.get("suggest_amount")),
+               fm(_pv.get("actual_max_loss")),
+               "bad" if _pv.get("silent") else "ok",
+               esc("静默不推送" if _pv.get("silent") else
+                   {"全仓": "全仓出击", "轻仓": "轻仓试错"}.get(_pol.get("label"), "半仓防御"))),
+            unsafe_allow_html=True)
 with st.form("position_form", border=False):
     a, b, c = st.columns(3)
     with a:
@@ -550,7 +697,8 @@ with st.form("position_form", border=False):
                              help="波段买点用新资金；做T仅限原有底仓，不鼓励加仓")
     if st.form_submit_button("💾 保存至云端", **_sub()):
         try:
-            payload = {"qty": int(nq), "cost": float(nc), "cash": float(nk), "updated_at": bot.iso_cn()}
+            payload = {"qty": int(nq), "cost": float(nc), "cash": float(nk),
+                       "updated_at": bot.iso_cn()}
             ok = store.set("position", payload)
             qty, cost, cash, pos = int(nq), float(nc), float(nk), payload
             _db_health.clear()
@@ -562,6 +710,8 @@ with st.form("position_form", border=False):
             st.rerun()
         except Exception as e:
             st.error("保存失败：" + esc(e))
+st.caption("⚙️ 以损定量的「允许单笔最大亏损金额」固定读取 config.json 的 max_loss_per_trade（当前 %s 元），界面不提供该输入框；改风险参数请编辑配置文件或 Streamlit Secrets。"
+           % fm(bot.safe_float(cfg.get("max_loss_per_trade"), 100.0)))
 
 st.markdown('<div class="section">04 / 做T账本（今日差价精算）</div>', unsafe_allow_html=True)
 ledger = state.get("t_ledger") or []

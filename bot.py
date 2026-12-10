@@ -12,7 +12,7 @@ market_context 传给 signal_rules.apply_rules 统一裁决。
 或由 app.py 的 APScheduler 调用 run_once()。
 """
 from __future__ import annotations
-import argparse, datetime as dt, json, logging, os, pathlib, re, threading, time, uuid
+import argparse, datetime as dt, json, logging, math, os, pathlib, re, threading, time, uuid
 import requests
 import signal_rules as rules
 
@@ -55,7 +55,36 @@ DEFAULTS = {
     "daily_filter_block_close": 0,       # 1=连下午闭环接回也屏蔽；0=闭环配对豁免
     "daily_bearish_days": 3,             # 日线资金偏空的观察天数
     "source_alert_enabled": 1,           # 主数据源降级是否推送微信告警
+    # ── v4 新增：结构止损 + 以损定量仓位精算 ──
+    "structure_enabled": 1,              # 1=启用结构止损模型（关闭则回到旧百分比止损）
+    "tick_size": 0.001,                  # ETF 最小变动价位（元）
+    "structure_stop_ticks": 2,           # 绝对止损线 = 支撑位 - N 个最小变动价位
+    "break_confirm_minutes": 10,         # 跌破绝对止损线后需持续 N 分钟未收回
+    "time_stop_clock": "14:45",          # 买入次日此钟点未达止盈且未破位 → 时间止损
+    "absolute_stop_pct": -3.0,           # 防跳空绝对底线：浮亏达到此值强制清仓
+    "max_loss_per_trade": 100.0,         # 允许单笔最大亏损金额（元）
+    "max_buy_amount": 5000.0,            # 单笔最大买入限制（元）
+    # ── v5 新增：市场场景自适应 + 下跌期衰竭豁免 ──
+    "regime_enabled": 1,
+    "regime_ma_period": 20,
+    "regime_slope_days": 3,
+    "uptrend_take_profit_pct": 5.0,      # 上涨期放宽止盈（防卖飞）
+    "exhaustion_vol_ratio": 0.5,         # 条件B：量 < VOL_MA20 × 此值
+    "exhaustion_amplitude_pct": 2.0,     # 条件C：振幅 < 此百分比
     "news_keywords": "半导体,芯片,费半,SOX,光刻,晶圆,存储", "sox_symbol": "int_sox",
+    # ── v6 新增：宏观与新闻风控（akshare 新闻 + 大模型情绪 + 双刹车 + 盘前日报） ──
+    "macro_enabled": 1,
+    "news_focus_keywords": "半导体,半导体设备,芯片,晶圆,光刻,刻蚀,存储,费半,SOX,集成电路,封装,光刻胶,制程,代工",
+    "news_max_items": 12,               # 送进情绪评分的最大新闻条数
+    "news_scan_interval_minutes": 30,   # 情绪扫描缓存（避免每轮巡检都调大模型）
+    "llm_api_url": "",                  # OpenAI 兼容 /chat/completions 完整地址；留空用默认 DeepSeek
+    "llm_api_key": "",                  # 建议放 Streamlit Secrets：LLM_API_KEY
+    "llm_model": "deepseek-chat",
+    "llm_timeout": 12,
+    "sentiment_block_threshold": -0.8,  # 评分低于此值 → 当天强制静默全部买入信号
+    "market_crash_pct": -5.0,           # 当日跌幅超过此值（更负）→ 强制静默全部买入信号
+    "macro_scan_clock": "08:30",        # 盘前宏观扫描时点
+    "macro_daily_window_minutes": 90,   # 该时点后 N 分钟内允许补发日报（应对云端休眠）
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -142,6 +171,9 @@ def load_config(path=None):
         "sendkey": ("SERVERCHAN_SENDKEY", "SENDKEY", "SERVERCHAN_KEY"),
         "supabase_url": ("SUPABASE_URL",), "supabase_key": ("SUPABASE_KEY", "SUPABASE_ANON_KEY"),
         "supabase_table": ("SUPABASE_TABLE",), "symbol": ("ETF_SYMBOL", "SYMBOL"),
+        "llm_api_url": ("LLM_API_URL", "OPENAI_BASE_URL"),
+        "llm_api_key": ("LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"),
+        "llm_model": ("LLM_MODEL", "OPENAI_MODEL"),
     }.items():
         v = _secret(*names)
         if v:
@@ -151,7 +183,8 @@ def load_config(path=None):
     sym = re.sub(r"^(sh|sz|bj)", "", str(cfg.get("symbol") or "159516").strip().lower())
     cfg["symbol"] = re.sub(r"[^0-9A-Za-z]", "", sym) or "159516"
     for k in ("symbol_name", "sendkey", "supabase_url", "supabase_key", "supabase_table",
-              "fundflow_on_unavailable", "daily_filter_mode"):
+              "fundflow_on_unavailable", "daily_filter_mode",
+              "llm_api_url", "llm_api_key", "llm_model", "news_focus_keywords", "macro_scan_clock"):
         cfg[k] = str(cfg.get(k) or "").strip()
     cfg["supabase_url"] = cfg["supabase_url"].rstrip("/")
     return cfg
@@ -923,6 +956,397 @@ def fetch_aux(cfg):
 
 
 # ══════════════════════════════════════════════════════════════════
+# 四-B、宏观与新闻风控（v6）
+#   akshare 财经快讯 / 新闻联播 → 大模型情绪评分（-1 ~ +1） → 双刹车
+#   利空刹车：评分 < -0.8 → 当天强制静默全部买入信号 + 微信提醒
+#   市场异常刹车：当日跌幅超过 5% → 同样强制静默全部买入信号
+#   盘前扫描：每日 08:30 抓隔夜新闻，生成「宏观情绪日报」推微信
+#   情绪结果缓存于 StateStore（默认 30 分钟），避免每轮巡检重复调用大模型
+# ══════════════════════════════════════════════════════════════════
+SENTIMENT_KEY = "news_sentiment"
+MACRO_DAILY_KEY = "macro_daily"
+MACRO_BRAKE_TYPE = "macro_brake"
+MACRO_DAILY_TYPE = "macro_daily"
+LLM_DEFAULT_URL = "https://api.deepseek.com/v1/chat/completions"
+MACRO_KEYWORDS = ("美联储", "加息", "降息", "关税", "出口管制", "制裁", "A股", "美股", "汇率",
+                  "通胀", "PMI", "GDP", "芯片", "半导体", "人工智能", "算力", "英伟达")
+
+SENTIMENT_SYSTEM = (
+    "你是 A 股半导体设备 ETF 的宏观与新闻情绪分析师。只依据给定的新闻标题与摘要，"
+    "判断它们对半导体/半导体设备板块未来 1-3 个交易日的情绪影响。"
+    "输出严格 JSON：{\"score\": -1到1之间的小数, \"reason\": \"不超过60字的中文理由\"}。"
+    "-1=极度利空（重大制裁/出口管制/断供/崩盘），-0.8=重大利空，0=中性，"
+    "+0.8=显著利好，+1=极度利好。不要输出 JSON 以外的任何内容。")
+NEG_WORDS = {"制裁": 2.0, "禁令": 2.0, "出口管制": 2.5, "实体清单": 2.5, "断供": 2.5,
+             "封锁": 2.0, "加征关税": 2.0, "反倾销": 1.5, "限制出口": 2.0, "利空": 2.0,
+             "暴跌": 2.0, "跳水": 1.8, "大跌": 1.5, "衰退": 2.0, "亏损": 1.5,
+             "下调": 1.5, "下滑": 1.2, "疲软": 1.2, "减产": 1.2, "调查": 1.2,
+             "限制": 1.0, "风险": 0.8, "暂停": 1.0, "<｜hy_place▁holder▁no▁813｜>": 1.5}
+POS_WORDS = {"突破": 1.8, "创新高": 1.8, "超预期": 1.8, "大涨": 1.8, "利好": 2.0,
+             "国产替代": 1.8, "扩产": 1.5, "涨价": 1.5, "补贴": 1.5, "扶持": 1.5,
+             "减税": 1.5, "回暖": 1.5, "投产": 1.2, "订单": 1.2, "中标": 1.2,
+             "增长": 1.2, "放量": 1.0, "复苏": 1.5}
+
+
+def _df_rows(df, limit=80):
+    """把 akshare DataFrame 安全转成 dict 列表（列名以实测 1.20.76 为准）。"""
+    if df is None:
+        return []
+    try:
+        if hasattr(df, "head") and hasattr(df, "to_dict"):
+            return [dict(r) for r in df.head(limit).to_dict("records")]
+    except Exception:
+        pass
+    try:
+        return [dict(r) for r in list(df)[:limit] if isinstance(r, dict)]
+    except Exception:
+        return []
+
+
+def _ak_call(name, *args):
+    if ak is None:
+        return None
+    fn = getattr(ak, name, None)
+    if fn is None:
+        return None
+    try:
+        return fn(*args)
+    except Exception as e:
+        LOG.warning("akshare %s 异常：%s", name, str(e)[:120])
+        return None
+
+
+def _news_item(title, summary, when, source):
+    t = re.sub(r"\s+", " ", str(title or "").strip())
+    s = re.sub(r"\s+", " ", str(summary or "").strip())
+    if not t and not s:
+        return None
+    return {"title": (t or s)[:120], "summary": s[:300], "time": str(when or "")[:19],
+            "source": source}
+
+
+def fetch_news_ak(cfg, now=None, limit=None):
+    """akshare 抓取半导体相关财经新闻 + 新闻联播要点，逐源独立容错。"""
+    now = now or now_cn()
+    cap = max(3, int(safe_float(cfg.get("news_max_items"), 12)))
+    focus = [x.strip() for x in str(cfg.get("news_focus_keywords") or "").split(",") if x.strip()]
+    if not focus:
+        focus = [x.strip() for x in str(cfg.get("news_keywords") or "").split(",") if x.strip()]
+    items, used = [], []
+
+    def take(name, args, title_col, body_col, time_col, source, per=60):
+        df = _ak_call(name, *args)
+        rows = _df_rows(df, per)
+        if not rows:
+            return
+        used.append(source)
+        for r in rows:
+            it = _news_item(r.get(title_col), r.get(body_col), r.get(time_col), source)
+            if it:
+                items.append(it)
+
+    take("stock_news_global_em", (), "标题", "摘要", "发布时间", "东方财富全球财经快讯", 200)
+    take("stock_news_cjzc_em", (), "标题", "摘要", "发布时间", "东方财富财经要闻", 120)
+    take("stock_news_global_cls", ("全部",), "标题", "内容", "发布时间", "财联社电报", 60)
+    take("stock_news_global_ths", (), "标题", "内容", "发布时间", "同花顺快讯", 60)
+    take("stock_news_global_sina", (), "", "内容", "时间", "新浪财经快讯", 60)
+    # 新闻联播要点：抓当日/前一日文字稿，取标题+正文开头
+    d = now.date()
+    for back in (1, 0, 2):
+        day = (d - dt.timedelta(days=back)).strftime("%Y%m%d")
+        df = _ak_call("alternative_news_cctv", day)
+        rows = _df_rows(df, 20)
+        if not rows:
+            continue
+        used.append("新闻联播")
+        for r in rows:
+            it = _news_item(r.get("title"), r.get("content"), r.get("date"), "新闻联播")
+            if it:
+                items.append(it)
+        break
+    # ETF/个股相关新闻（可选源）
+    take("stock_news_em", (str(cfg.get("symbol") or "159516"),), "新闻标题", "新闻内容",
+         "发布时间", "个股新闻", 10)
+
+    # 去重
+    seen, uniq = set(), []
+    for it in items:
+        k = it["title"][:60]
+        if k and k not in seen:
+            seen.add(k)
+            uniq.append(it)
+    items = uniq
+    hit = [x for x in items if any(k in (x["title"] + x["summary"]) for k in focus)]
+    if len(hit) < 3:
+        extra = [x for x in items if x not in hit and any(k in (x["title"] + x["summary"]) for k in MACRO_KEYWORDS)]
+        hit += extra
+    if len(hit) < 3:
+        hit += [x for x in items if x not in hit]
+    out = {"items": hit[:cap], "sources": used, "total": len(items), "focus_hits": len(hit),
+           "cctv": "新闻联播" in used, "akshare": bool(used), "fallback": False,
+           "updated_at": iso_cn(now), "reason": ""}
+    if not used:
+        # akshare 全挂：退回原有东财快讯接口，保证链路不断
+        out["fallback"] = True
+        out["reason"] = "akshare 新闻接口全部不可用，已降级为东财快讯"
+        out["items"] = [{"title": str(n.get("title") or ""), "summary": "",
+                         "time": str(n.get("time") or ""), "source": "东财快讯(降级)"}
+                        for n in (_news(cfg) or [])][:cap]
+    elif not out["items"]:
+        out["reason"] = "新闻源可连但无有效条目"
+    return out
+
+
+def keyword_sentiment(items):
+    """无大模型 Key / 大模型失败时的离线词典降级打分（永不抛异常）。"""
+    pos = neg = 0.0
+    hits = []
+    for it in (items or []):
+        if not isinstance(it, dict):
+            continue
+        txt = str(it.get("title") or "") + " " + str(it.get("summary") or "")
+        for w, v in NEG_WORDS.items():
+            if w in txt:
+                neg += v
+                hits.append("-" + w)
+        for w, v in POS_WORDS.items():
+            if w in txt:
+                pos += v
+                hits.append("+" + w)
+    score = max(-1.0, min(1.0, (pos - neg) / 6.0))
+    return {"score": round(score, 3), "engine": "keyword",
+            "reason": "关键词词典降级评分：利好词权重 %.1f / 利空词权重 %.1f" % (pos, neg),
+            "hits": hits[:12]}
+
+
+def score_sentiment_llm(cfg, items):
+    """OpenAI 兼容 /chat/completions 情绪评分；失败自动降级为关键词词典。"""
+    key = str(cfg.get("llm_api_key") or "").strip()
+    if not key or not items:
+        r = keyword_sentiment(items)
+        r["reason"] = ("未配置大模型 Key，已启用关键词词典降级：" + r["reason"]) if not key else "无新闻条目，词典降级"
+        return r
+    url = str(cfg.get("llm_api_url") or LLM_DEFAULT_URL).strip().rstrip("/")
+    model = str(cfg.get("llm_model") or "deepseek-chat").strip()
+    lines = []
+    for i, it in enumerate(items[:12], 1):
+        lines.append("%d. [%s] %s ｜ %s" % (i, it.get("source") or "新闻",
+                                            str(it.get("title") or "")[:100],
+                                            str(it.get("summary") or "")[:160]))
+    body = ("以下是今日抓取的与半导体/半导体设备相关的财经新闻与新闻联播要点，"
+            "请给出对半导体设备板块的综合情绪评分：\n\n" + "\n".join(lines))
+    try:
+        r = requests.post(url,
+                          headers={"Authorization": "Bearer " + key,
+                                   "Content-Type": "application/json", **UA},
+                          json={"model": model, "temperature": 0, "max_tokens": 300,
+                                "messages": [{"role": "system", "content": SENTIMENT_SYSTEM},
+                                             {"role": "user", "content": body}]},
+                          timeout=max(3, int(safe_float(cfg.get("llm_timeout"), 12))))
+        r.raise_for_status()
+        content = str(((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        m = re.search(r"\{[\s\S]*?\}", content)
+        obj = json.loads(m.group(0)) if m else {}
+        score = safe_float(obj.get("score"), None)
+        if score is None:
+            n = re.search(r"-?\d+(?:\.\d+)?", content)
+            score = safe_float(n.group(0), None) if n else None
+        if score is None:
+            raise ValueError("大模型返回中无可用评分：" + content[:100])
+        return {"score": round(max(-1.0, min(1.0, score)), 3), "engine": "llm/" + model,
+                "reason": str(obj.get("reason") or "大模型情绪评分")[:120], "hits": []}
+    except Exception as e:
+        LOG.warning("大模型情绪评分失败，降级词典：%s", str(e)[:140])
+        r = keyword_sentiment(items)
+        r["reason"] = "大模型不可用（%s），%s" % (str(e)[:60], r["reason"])
+        return r
+
+
+def fetch_sentiment(cfg, store=None, now=None, force=False):
+    """带 StateStore 缓存的情绪扫描；任何异常都不抛，返回 engine=unavailable。"""
+    now = now or now_cn()
+    store = store or StateStore(cfg)
+    gap = max(1, int(safe_float(cfg.get("news_scan_interval_minutes"), 30))) * 60
+    ts = now.timestamp()
+    if not force:
+        try:
+            c = store.get(SENTIMENT_KEY, {}) or {}
+            if isinstance(c, dict) and c.get("date") == rules.today_key(now) and \
+                    ts - safe_float(c.get("at_ts")) < gap and c.get("items") is not None:
+                return c
+        except Exception:
+            pass
+    try:
+        news = fetch_news_ak(cfg, now)
+        sc = score_sentiment_llm(cfg, news["items"])
+        sent = {"score": sc["score"], "engine": sc["engine"], "reason": sc["reason"],
+                "items": news["items"], "headlines": [x["title"] for x in news["items"][:6]],
+                "sources": news["sources"], "news_count": len(news["items"]),
+                "cctv": news["cctv"], "fallback": news["fallback"],
+                "news_reason": news["reason"], "hits": sc.get("hits", []),
+                "at": iso_cn(now), "at_ts": ts, "date": rules.today_key(now)}
+        store.set(SENTIMENT_KEY, sent)
+        return sent
+    except Exception as e:
+        LOG.warning("情绪扫描异常：%s", str(e)[:140])
+        return {"score": None, "engine": "unavailable", "reason": "情绪扫描异常：" + str(e)[:100],
+                "items": [], "headlines": [], "sources": [], "news_count": 0,
+                "cctv": False, "fallback": True, "at": iso_cn(now), "at_ts": 0,
+                "date": rules.today_key(now)}
+
+
+def build_macro_risk(cfg, snap, sentiment, now=None):
+    """把情绪评分与实时涨跌幅翻译成规则层可用的双刹车开关（不联网）。"""
+    now = now or now_cn()
+    sent = sentiment if isinstance(sentiment, dict) else {}
+    snap = snap if isinstance(snap, dict) else {}
+    enabled = bool(cfg.get("macro_enabled", 1))
+    score = sent.get("score")
+    score = score if isinstance(score, (int, float)) and score == score else None
+    thr = float(cfg.get("sentiment_block_threshold", -0.8) or -0.8)
+    crash = float(cfg.get("market_crash_pct", -5.0) or -5.0)
+    pct = snap.get("pct")
+    pct = pct if isinstance(pct, (int, float)) and pct == pct else None
+    news_brake = bool(enabled and score is not None and score < thr)
+    crash_brake = bool(enabled and pct is not None and pct < crash)
+    reasons = []
+    if news_brake:
+        reasons.append("新闻情绪 %+.2f < 极度利空阈值 %+.2f（%s）" % (score, thr, sent.get("engine") or "未知引擎"))
+    if crash_brake:
+        reasons.append("当日跌幅 %+.2f%% 超过 %+.1f%% 市场异常线" % (pct, crash))
+    out = {"enabled": enabled, "score": score, "engine": sent.get("engine") or "unavailable",
+           "threshold": thr, "crash_pct": crash, "pct": pct,
+           "news_brake": news_brake, "crash_brake": crash_brake,
+           "brake": news_brake or crash_brake, "allow_buy": not (news_brake or crash_brake),
+           "reasons": reasons, "reason": " + ".join(reasons) if reasons else "宏观风控未触发",
+           "headlines": sent.get("headlines") or [], "news_count": sent.get("news_count") or 0,
+           "cctv": bool(sent.get("cctv")), "at": sent.get("at") or "", "date": rules.today_key(now),
+           "notes": ["宏观风控：" + x for x in reasons] if reasons else
+                    ["宏观风控：情绪 %s（%s），未触发刹车" % (
+                        ("%+.2f" % score) if score is not None else "不可用", out_engine(sent))]}
+    return out
+
+
+def out_engine(sent):
+    return str((sent or {}).get("engine") or "unavailable")
+
+
+def macro_brake_message(cfg, risk):
+    """双刹车的微信文案；利空刹车严格使用用户指定标题。"""
+    risk = risk if isinstance(risk, dict) else {}
+    lines = []
+    if risk.get("news_brake"):
+        lines += ["**⚠️ 监控到重大利空新闻，已暂停买入信号，请人工核查。**", "",
+                  "📉 **AI 情绪评分**：%+.2f（阈值 %+.2f，引擎 %s）" %
+                  (safe_float(risk.get("score")), safe_float(risk.get("threshold"), -0.8),
+                   risk.get("engine") or "—"),
+                  "", "📰 **相关新闻要点**："]
+        for i, h in enumerate((risk.get("headlines") or [])[:5], 1):
+            lines.append("%d. %s" % (i, h))
+        if not risk.get("headlines"):
+            lines.append("（新闻列表暂不可用）")
+    if risk.get("crash_brake"):
+        lines += ["", "🚨 **市场异常刹车**：%s 当日跌幅 %+.2f%%，已超过 %+.1f%% 异常线。" %
+                  (str(cfg.get("symbol") or "159516"), safe_float(risk.get("pct")),
+                   safe_float(risk.get("crash_pct"), -5.0))]
+    lines += ["", "🔒 **影响**：当天强制静默全部买入信号（波段买点 / 正T低吸），止损与清仓信号不受影响。",
+              "", "> 程序信号仅为量化风控提示，请人工核查新闻真实性后决策。"]
+    title = ("⚠️ 监控到重大利空新闻，已暂停买入信号，请人工核查。" if risk.get("news_brake") else
+             "⚠️ 市场异常：当日跌幅超 5%，已暂停买入信号")
+    return title, "\n".join(lines)
+
+
+def render_macro_daily(cfg, sentiment, risk, snap=None, now=None):
+    """盘前「宏观情绪日报」微信正文。"""
+    now = now or now_cn()
+    sent = sentiment if isinstance(sentiment, dict) else {}
+    risk = risk if isinstance(risk, dict) else {}
+    score = sent.get("score")
+    stxt = ("%+.2f" % score) if isinstance(score, (int, float)) else "不可用"
+    mood = ("极度利空" if isinstance(score, (int, float)) and score <= -0.8 else
+            "偏空" if isinstance(score, (int, float)) and score < -0.2 else
+            "偏多" if isinstance(score, (int, float)) and score > 0.2 else
+            "极度利好" if isinstance(score, (int, float)) and score >= 0.8 else "中性")
+    L = ["### 📰 盘前宏观情绪日报（%s）" % iso_cn(now), "",
+         "**AI 情绪评分**：%s / 判定：%s / 引擎：%s" % (stxt, mood, sent.get("engine") or "—"),
+         "", "**评分依据**：%s" % (sent.get("reason") or "—"),
+         "", "**抓取概况**：%d 条 · 来源 %s%s" %
+         (int(safe_float(sent.get("news_count"))), "、".join(sent.get("sources") or []) or "—",
+          " · 含新闻联播要点" if sent.get("cctv") else ""),
+         "", "**隔夜要点**（半导体 / 半导体设备 / 宏观）："]
+    heads = sent.get("headlines") or []
+    for i, h in enumerate(heads[:6], 1):
+        L.append("%d. %s" % (i, h))
+    if not heads:
+        L.append("（隔夜新闻接口暂不可用，请人工看盘）")
+    L += ["", "**风控状态**：%s" %
+          ("⛔ 已触发利空/市场异常刹车，今日暂停买入信号" if risk.get("brake") else "✅ 未触发刹车，按场景策略正常执行"),
+          "情绪日更：%s ｜ 阈值 %+.2f ｜ 市场异常线 %+.1f%%" %
+          (sent.get("at") or "—", safe_float(cfg.get("sentiment_block_threshold"), -0.8),
+           safe_float(cfg.get("market_crash_pct"), -5.0)),
+          "", "> 每日 %s 开盘前自动推送；仅为程序信号，非投资建议。" % str(cfg.get("macro_scan_clock") or "08:30")]
+    return "📰 盘前宏观情绪日报（%s）" % now.strftime("%Y-%m-%d"), "\n".join(L)
+
+
+def _premarket_due(cfg, store, now=None):
+    """日报补发判定：处于盘前扫描时间窗内且今日未发过（应对云端休眠导致 cron 漏跑）。"""
+    now = now or now_cn()
+    if not cfg.get("macro_enabled", 1):
+        return False
+    a = rules._hhmm(cfg.get("macro_scan_clock", "08:30"))
+    win = max(1, int(safe_float(cfg.get("macro_daily_window_minutes"), 90)))
+    m = now.hour * 60 + now.minute
+    if not (a <= m <= a + win):
+        return False
+    try:
+        last = store.get(MACRO_DAILY_KEY, {}) or {}
+        if isinstance(last, dict) and last.get("date") == rules.today_key(now):
+            return False
+    except Exception:
+        pass
+    ok, _ = rules.is_trading_day(now)
+    return ok
+
+
+def premarket_scan(cfg=None, store=None, now=None, force=False, check_window=True):
+    """盘前宏观扫描：抓隔夜新闻 → 情绪评分 → 生成日报 → 微信推送（每日仅 1 次）。"""
+    cfg = cfg or load_config()
+    store = store or StateStore(cfg)
+    now = now or now_cn()
+    out = {"pushed": False, "reason": "", "score": None, "at": iso_cn(now)}
+    if not cfg.get("macro_enabled", 1):
+        out["reason"] = "宏观风控未启用"
+        return out
+    if check_window and not _premarket_due(cfg, store, now):
+        out["reason"] = "不在盘前扫描窗口或今日已发"
+        return out
+    try:
+        sent = fetch_sentiment(cfg, store, now, force=True)
+        risk = build_macro_risk(cfg, {"pct": None}, sent, now)
+        out["score"] = sent.get("score")
+        g = SignalGuard(store, cfg)
+        tk, why = g.try_acquire_daily(MACRO_DAILY_TYPE)
+        if not tk:
+            out["reason"] = "今日日报已推送（%s）" % why
+            return out
+        title, desp = render_macro_daily(cfg, sent, risk, None, now)
+        if push(cfg, title, desp):
+            g.mark_daily_sent(MACRO_DAILY_TYPE, tk, {"score": sent.get("score")})
+            store.set(MACRO_DAILY_KEY, {"date": rules.today_key(now), "at": iso_cn(now),
+                                        "score": sent.get("score"), "engine": sent.get("engine"),
+                                        "headlines": sent.get("headlines") or []})
+            out["pushed"] = True
+            out["reason"] = "盘前宏观情绪日报已推送"
+        else:
+            g.release_daily(MACRO_DAILY_TYPE, tk)
+            out["reason"] = "日报推送失败（SendKey 未配置或网络异常），锁已释放"
+    except Exception as e:
+        LOG.warning("盘前宏观扫描异常：%s", str(e)[:140])
+        out["reason"] = "扫描异常已兜底：" + str(e)[:100]
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════
 # 五、策略评估（候选信号；最终否决在 signal_rules.apply_rules）
 # ══════════════════════════════════════════════════════════════════
 def _vctx(minutes, snap, cfg):
@@ -1030,10 +1454,12 @@ def evaluate(snap, minutes, position, cfg, t_context=None, now=None, market_cont
         out["notes"].append("行情快照为空，策略跳过")
         return out
     mc = market_context if isinstance(market_context, dict) else {}
+    reg = mc.get("regime") if isinstance(mc.get("regime"), dict) else {}
     pos = position if isinstance(position, dict) else {}
     q, cost, cash = int(safe_float(pos.get("qty"))), safe_float(pos.get("cost")), safe_float(pos.get("cash"))
     price, pct = safe_float(snap.get("price")), safe_float(snap.get("pct"))
-    tp, sl = float(cfg.get("take_profit_pct", 3)), float(cfg.get("stop_loss_pct", -2))
+    tp = float(safe_float(reg.get("take_profit_pct"), float(cfg.get("take_profit_pct", 3))))
+    sl = float(cfg.get("stop_loss_pct", -2))
     pp = (price / cost - 1) * 100 if q > 0 and cost > 0 else None
     out["pnl"] = {"qty": q, "cost": cost, "cash": cash, "price": price, "pct": pct,
                   "pnl": round((price - cost) * q, 2) if q > 0 and cost > 0 else 0,
@@ -1058,11 +1484,17 @@ def evaluate(snap, minutes, position, cfg, t_context=None, now=None, market_cont
                 sh *= 0.6
                 out["notes"].append("日线向下（降权）：缩量买点门槛收紧至 %.2f" % sh)
             c1, c2, c3 = price >= ctx["first_low"] * 0.999, ctx["ratio"] <= sh, price < ctx["vwap"]
+            relaxed = bool(reg.get("buy_relaxed"))
+            if relaxed:
+                c1, c3 = True, True
+                out["notes"].append("上涨期买入放宽：仅保留「5分钟缩量回踩 + 10:00 后」，不再要求不破前低/价<VWAP")
             n = now or now_cn()
             c4 = n.hour * 60 + n.minute >= rules._hhmm(cfg.get("band_signal_open", "10:00"))
             bm.update({"vwap": round(ctx["vwap"], 4), "first_low": round(ctx["first_low"], 4),
                        "vol_ratio": round(ctx["ratio"], 3), "不破前30分钟低点": c1,
                        "5分钟缩量至50%以下": c2, "现价<VWAP": c3,
+                       "上涨期放宽买入条件": relaxed and c2,
+                       "regime": reg.get("label") or cfg.get("regime_label") or "震荡期",
                        "direction": "资金流/日线放行" if not (mc.get("fundflow_veto") or mc.get("daily_block_long"))
                        else "方向否决（规则层将拦截）"})
             if c1 and c2 and c3 and c4:
@@ -1078,6 +1510,274 @@ def evaluate(snap, minutes, position, cfg, t_context=None, now=None, market_cont
     else:
         out["t_metrics"] = {"enabled": q > 0, "ready": False, "silent_reason": why}
     return out
+
+
+# ══════════════════════════════════════════════════════════════════
+# 五·B、结构止损 + 以损定量仓位精算（v4）
+#     1) 支撑位 = max(今日最低价, 昨日最低价)
+#        绝对止损线 = 支撑位 - N 个最小变动价位（默认 2 × 0.001）
+#     2) 建议买入金额 = 允许单笔最大亏损 / ((买入价 - 绝对止损线) / 买入价)
+#        超过「单笔最大买入限制」或可用资金则按上限提示，并按 100 份整手取整
+#     3) 卖出（T+1 才可卖）：破位 10 分钟未收回 / 次日 14:45 时间止损 / 浮亏 -3% 绝对底线
+#     状态持久化在 StateStore 的 structure_position 键，休眠重启不丢
+# ══════════════════════════════════════════════════════════════════
+STRUCTURE_KEY = "structure_position"
+
+
+def compute_support(snap, bars, cfg, now=None):
+    """取今日/昨日最低价，返回支撑位与绝对止损线（纯计算，不联网）。"""
+    now = now or now_cn()
+    today = rules.today_key(now)
+    snap = snap if isinstance(snap, dict) else {}
+    bars = [b for b in (bars or []) if isinstance(b, dict) and safe_float(b.get("low")) > 0]
+    out = {"valid": False, "date": today, "today_low": None, "prev_low": None,
+           "support": None, "abs_stop": None, "tick": 0.001, "ticks": 2, "reason": ""}
+    today_low = safe_float(snap.get("low"))
+    today_bar_low, prev_low = 0.0, 0.0
+    for b in bars:
+        d, lo = str(b.get("date") or "")[:10], safe_float(b.get("low"))
+        if d == today:
+            today_bar_low = lo
+        elif d < today:
+            prev_low = lo
+    if today_low <= 0:
+        today_low = today_bar_low
+    if prev_low <= 0 and len(bars) >= 2:
+        prev_low = safe_float(bars[-2].get("low"))
+    out["today_low"] = round(today_low, 4) if today_low > 0 else None
+    out["prev_low"] = round(prev_low, 4) if prev_low > 0 else None
+    if today_low <= 0 or prev_low <= 0:
+        out["reason"] = "今日/昨日最低价不可得，结构止损失效，买点强制静默"
+        return out
+    tick = safe_float(cfg.get("tick_size"), 0.001)
+    tick = tick if tick > 0 else 0.001
+    ticks = max(0, int(safe_float(cfg.get("structure_stop_ticks"), 2)))
+    support = max(today_low, prev_low)
+    abs_stop = round(support - tick * ticks, 4)
+    out.update({"tick": tick, "ticks": ticks, "support": round(support, 4), "abs_stop": abs_stop})
+    if abs_stop <= 0:
+        out["reason"] = "绝对止损线计算异常（≤0），买点强制静默"
+        return out
+    out["valid"] = True
+    out["reason"] = "支撑位取今低 %.4f / 昨低 %.4f 较高者，减 %d × %.4f 最小变动价位" % (
+        today_low, prev_low, ticks, tick)
+    return out
+
+
+def position_policy(regime):
+    """信号分级 → 基础仓位比例（智能动态仓位分配）。
+
+    底部衰竭反转信号 100% 全仓 / 震荡期缩量买点 50% 半仓 / 上涨期回踩买点 30% 轻仓。
+    """
+    reg = regime if isinstance(regime, dict) else {}
+    ex = reg.get("exhaustion") if isinstance(reg.get("exhaustion"), dict) else {}
+    if ex.get("enabled"):
+        return {"key": "exhaustion", "ratio": 1.0, "label": "全仓",
+                "signal": "底部衰竭反转信号", "regime": reg.get("label") or "下跌期"}
+    if reg.get("regime") == "uptrend":
+        return {"key": "uptrend", "ratio": 0.3, "label": "轻仓",
+                "signal": "上涨期回踩买点", "regime": "上涨期"}
+    return {"key": "shock", "ratio": 0.5, "label": "半仓",
+            "signal": "震荡期缩量买点", "regime": reg.get("label") or "震荡期"}
+
+
+def plan_position(cfg, price, abs_stop, pos, regime=None):
+    """智能动态仓位分配：理论金额 / 策略限额 / 可用资金 三者取最小。
+
+    理论金额 = 最大可容忍亏损额 / ((现价 - 结构止损价) / 现价)
+    策略限额 = 可用资金 × 基础仓位比例（按信号分级）
+    最终建议买入金额 = min(理论金额, 策略限额, 可用资金)，< 100 元静默不推送。
+    界面不设「单笔买入限额」与「允许亏损额」输入框，风险参数统一读取
+    config.json 的 max_loss_per_trade（默认 100 元，可用 Secrets/环境变量覆盖）。
+    """
+    pol = position_policy(regime)
+    pos = pos if isinstance(pos, dict) else {}
+    max_loss = safe_float(cfg.get("max_loss_per_trade"), 100.0)
+    cash = safe_float(pos.get("cash"), 0.0)
+    out = {"valid": False, "reason": "", "price": round(price, 4), "abs_stop": abs_stop,
+           "max_loss": max_loss, "cash": cash,
+           "regime": pol["regime"], "signal": pol["signal"], "position_label": pol["label"],
+           "base_ratio": pol["ratio"], "strategy_cap": 0.0,
+           "risk_pct": 0.0, "raw_amount": 0.0, "cap_amount": 0.0, "capped_by": "",
+           "suggest_amount": 0.0, "final_amount": 0.0, "suggest_qty": 0,
+           "actual_amount": 0.0, "actual_max_loss": 0.0, "silent": True}
+    if price <= 0 or abs_stop <= 0:
+        out["reason"] = "现价或结构止损价无效，无法以损定量"
+        return out
+    risk_pct = (price - abs_stop) / price
+    out["risk_pct"] = round(risk_pct, 6)
+    if risk_pct <= 0:
+        out["reason"] = "结构止损价不低于现价（%.4f ≤ %.4f），风险距离为零，买点强制静默" % (abs_stop, price)
+        return out
+    if max_loss <= 0:
+        out["reason"] = "最大可容忍亏损额未正确设置"
+        return out
+    theoretical = max_loss / risk_pct
+    strategy_cap = cash * pol["ratio"] if cash > 0 else 0.0
+    out["raw_amount"] = round(theoretical, 2)
+    out["strategy_cap"] = round(strategy_cap, 2)
+    out["cap_amount"] = round(min(strategy_cap, cash if cash > 0 else strategy_cap), 2)
+    final = min(theoretical, strategy_cap, cash) if cash > 0 else 0.0
+    out["suggest_amount"] = round(final, 2)
+    out["final_amount"] = round(final, 2)
+    if theoretical > final + 0.005:
+        if cash > 0 and abs(final - cash) < 0.01 and cash < strategy_cap:
+            out["capped_by"] = "可用资金"
+        else:
+            out["capped_by"] = "策略限额（%s %.0f%%）" % (pol["label"], pol["ratio"] * 100)
+    if final < 100.0:
+        out["silent"] = True
+        out["reason"] = "最终建议金额 %s 元 < 100 元，静默不推送" % fmt_money(final)
+        return out
+    qty = int(math.floor(final / (price * 100))) * 100
+    out["suggest_qty"] = qty
+    out["actual_amount"] = round(qty * price, 2)
+    out["actual_max_loss"] = round(qty * (price - abs_stop), 2)
+    out["silent"] = qty < 100
+    out["valid"] = qty >= 100
+    if not out["valid"]:
+        out["reason"] = "最终金额 %s 元按整手折算不足 100 份，建议不建仓" % fmt_money(final)
+    else:
+        out["reason"] = ("%s %s（%.0f%%）：理论 %s 元 / 策略限额 %s 元 / 可用资金 %s 元 → 取最小 %s 元%s，折 %s 份"
+                         % (pol["regime"], pol["signal"], pol["ratio"] * 100,
+                            fmt_money(theoretical), fmt_money(strategy_cap), fmt_money(cash),
+                            fmt_money(final), ("（受%s约束）" % out["capped_by"]) if out["capped_by"] else "",
+                            format(qty, ",")))
+    return out
+
+
+def build_structure_plan(snap, bars, cfg, pos, now=None, regime=None):
+    """给 app 展示与 run_once 推送共用的结构计划快照。
+
+    v5：衰竭豁免成立时，止损位强制设为最近 3 天最低点，并据此重算买入金额。
+    """
+    reg = regime if isinstance(regime, dict) else {}
+    s = compute_support(snap, bars, cfg, now)
+    ex = reg.get("exhaustion") if isinstance(reg.get("exhaustion"), dict) else {}
+    override = safe_float(ex.get("stop_override")) if ex.get("enabled") else 0.0
+    if s["valid"] and override > 0:
+        s["original_support"] = s["support"]
+        s["original_abs_stop"] = s["abs_stop"]
+        s["support"] = round(override, 4)
+        s["abs_stop"] = round(override, 4)
+        s["stop_override"] = True
+        s["reason"] += "；【底部衰竭反转信号】止损位强制设为 3 天最低点 %.4f，已据此重算买入金额" % override
+    price = safe_float((snap or {}).get("price"))
+    p = (plan_position(cfg, price, s.get("abs_stop") or 0, pos, reg) if s["valid"]
+         else plan_position(cfg, price, 0, pos, reg))
+    return {"enabled": bool(cfg.get("structure_enabled", 1)), "support": s, "plan": p,
+            "regime": reg, "policy": p and {"label": p["position_label"], "ratio": p["base_ratio"],
+                                            "signal": p["signal"], "regime": p["regime"]},
+            "title_tag": ex.get("title_tag") or "",
+            "exhaustion_reason": ex.get("reason") or ""}
+
+
+def open_structure(cfg, snap, bars, pos, now, sp):
+    """买点推送成功后建立结构持仓档案。"""
+    s, p = sp["support"], sp["plan"]
+    return {"active": True, "closed": False, "buy_date": rules.today_key(now),
+            "opened_at": iso_cn(now), "buy_price": p["price"],
+            "today_low": s.get("today_low"), "prev_low": s.get("prev_low"),
+            "support": s.get("support"), "abs_stop": s.get("abs_stop"),
+            "tick": s.get("tick"), "ticks": s.get("ticks"),
+            "suggest_amount": p.get("suggest_amount"), "suggest_qty": p.get("suggest_qty"),
+            "actual_amount": p.get("actual_amount"), "actual_max_loss": p.get("actual_max_loss"),
+            "max_loss": p.get("max_loss"), "position_label": p.get("position_label"),
+            "base_ratio": p.get("base_ratio"), "strategy_cap": p.get("strategy_cap"),
+            "stop_override": bool(s.get("stop_override")),
+            "regime": sp.get("regime", {}).get("regime") if isinstance(sp.get("regime"), dict) else "shock",
+            "break_since": None, "time_stop_done": False,
+            "close_reason": None, "closed_at": None}
+
+
+def _parse_cn(s, default=None):
+    try:
+        return dt.datetime.strptime(str(s)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
+    except Exception:
+        return default
+
+
+def step_structure(struct, cfg, snap, bars, pos, now=None, regime=None):
+    """结构持仓状态机：返回 (新状态, 卖出信号列表, 备注)。纯函数，不读写存储。
+
+    优先级：绝对底线(-3%) > 结构破位(确认 N 分钟；下跌期 N=0 立即报警) > 时间止损(次日 14:45)。
+    T+1 冻结：建仓当日不产生任何卖出信号。
+    """
+    now = now or now_cn()
+    today = rules.today_key(now)
+    st = dict(struct) if isinstance(struct, dict) else {}
+    sigs, notes = [], []
+    if not cfg.get("structure_enabled", 1):
+        return st, sigs, ["结构止损模型未启用"]
+    if not st.get("active") or st.get("closed"):
+        return st, sigs, notes
+    buy_date = str(st.get("buy_date") or "")
+    if not buy_date:
+        return st, sigs, ["结构持仓缺 buy_date，跳过卖出判定"]
+    price = safe_float((snap or {}).get("price"))
+    cost = safe_float((pos or {}).get("cost")) or safe_float(st.get("buy_price"))
+    pp = (price / cost - 1) * 100 if price > 0 and cost > 0 else None
+    abs_stop = safe_float(st.get("abs_stop"))
+    support = safe_float(st.get("support"))
+    if today <= buy_date:
+        notes.append("T+1 冻结：%s 买入的份额今日不可卖出，结构卖出信号静默" % buy_date)
+        return st, sigs, notes
+    base_metrics = {"pnl_pct": pp, "support": support, "abs_stop": abs_stop,
+                    "buy_price": st.get("buy_price"), "buy_date": buy_date,
+                    "price": price}
+    def _close(reason):
+        st["closed"] = True
+        st["close_reason"] = reason
+        st["closed_at"] = iso_cn(now)
+
+    # ① 绝对底线（防跳空，最高优先，无需 10 分钟确认）
+    absp = float(cfg.get("absolute_stop_pct", -3.0) or -3.0)
+    if pp is not None and pp <= absp:
+        notes.append("浮亏 %s 已达绝对底线 %s，强制清仓" % (fmt_pct(pp), fmt_pct(absp)))
+        sigs.append({"type": "absolute_stop", "metrics": dict(base_metrics, abs_line_pct=absp)})
+        _close("absolute_stop")
+        return st, sigs, notes
+
+    # ② 结构破位：跌破绝对止损线且 N 分钟未收回（下跌期 N=0，立即报警）
+    reg = regime if isinstance(regime, dict) else {}
+    need = reg.get("break_buffer_min")
+    need = float(need if need is not None else (cfg.get("break_confirm_minutes", 10) or 10))
+    if abs_stop > 0 and price > 0 and price < abs_stop:
+        since = st.get("break_since")
+        if not since:
+            st["break_since"] = iso_cn(now)
+            if need <= 0:
+                notes.append("下跌期右侧防守：跌破绝对止损线 %.4f，零缓冲立即报警" % abs_stop)
+                sigs.append({"type": "structure_stop", "metrics": dict(base_metrics, waited_min=0.0)})
+                _close("structure_stop")
+                return st, sigs, notes
+            notes.append("现价 %.4f 跌破绝对止损线 %.4f，开始 %.0f 分钟确认计时" % (price, abs_stop, need))
+        else:
+            waited = (now - _parse_cn(since, now)).total_seconds() / 60.0
+            if waited >= need:
+                notes.append("破位持续 %.1f 分钟未收回（≥ %.0f），触发结构破位止损" % (waited, need))
+                sigs.append({"type": "structure_stop", "metrics": dict(base_metrics, waited_min=round(waited, 1))})
+                _close("structure_stop")
+                return st, sigs, notes
+            notes.append("破位确认中：已 %.1f / %.0f 分钟，价格未收回" % (waited, need))
+    elif st.get("break_since"):
+        st["break_since"] = None
+        notes.append("价格收回绝对止损线 %.4f 上方，破位计时清零" % abs_stop)
+
+    # ③ 时间止损：T+1 日 14:45 后，未达止盈且未破位
+    clock = rules._hhmm(cfg.get("time_stop_clock", "14:45"))
+    t1 = rules.next_trading_day(buy_date)
+    tp = float(safe_float(reg.get("take_profit_pct"), float(cfg.get("take_profit_pct", 3) or 3)))
+    if (t1 is None or today == t1) and (now.hour * 60 + now.minute) >= clock and not st.get("time_stop_done"):
+        if not st.get("break_since") and (pp is None or pp < tp):
+            notes.append("次日 %s 后未达止盈线 %s 且未破位，触发时间止损" %
+                         (cfg.get("time_stop_clock", "14:45"), fmt_pct(tp)))
+            sigs.append({"type": "time_stop", "metrics": dict(base_metrics, take_profit_pct=tp)})
+            st["time_stop_done"] = True
+            _close("time_stop")
+        else:
+            notes.append("时间止损窗口：已达止盈或正处于破位确认，跳过时间止损")
+    return st, sigs, notes
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1128,7 +1828,8 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
         return render_error(sig_type, metrics.get("detail", ""))
     prefix = rules.TITLE_PREFIX[kind]
     label = rules.SIGNAL_LABELS.get(sig_type, sig_type)
-    title = "%s%s（%s）" % (prefix, label, iso_cn())
+    tag = str(metrics.get("title_tag") or "")
+    title = "%s%s%s（%s）" % (prefix, tag, label, iso_cn())
     price, pct = safe_float(snap.get("price")), safe_float(snap.get("pct"))
     w = safe_float(metrics.get("vwap")) or safe_float(snap.get("vwap")) or price
     q, cost, cash = int(safe_float(position.get("qty"))), safe_float(position.get("cost")), safe_float(position.get("cash"))
@@ -1143,12 +1844,57 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
          % (format(q, ","), cost, fmt_money(cash), fmt_money(pnl), fmt_pct(pp) if pp is not None else "—"), "",
          "📰 **辅助**：费半涨跌 %s。[%s]" % (fmt_pct(sox) if sox is not None else "—", nt)]
     if kind == "band":
+        sup = safe_float(metrics.get("support"))
+        a_stop = safe_float(metrics.get("abs_stop"))
+        scene_tp = float(safe_float(metrics.get("take_profit_pct"),
+                                    float(cfg.get("take_profit_pct", 3) or 3)))
+        if sig_type == "buy_point" and safe_float(metrics.get("suggest_amount")) > 0:
+            L += ["", "🚨 **【波段买点】现价 %.4f，建议买入 %s 元（基于结构支撑 %.4f 计算）。若破位最大亏损 %s 元。**"
+                  % (price, fmt_money(metrics.get("suggest_amount")), sup,
+                     fmt_money(metrics.get("actual_max_loss"))),
+                  "", "🧱 **结构止损**：今日低 %.4f / 昨日低 %.4f 取高者 %.4f，减 %d × %.4f 最小变动价位 → 绝对止损线 %.4f。"
+                  % (safe_float(metrics.get("today_low")), safe_float(metrics.get("prev_low")), sup,
+                     int(safe_float(metrics.get("ticks"), 2)), safe_float(metrics.get("tick"), 0.001), a_stop),
+                  "💵 **动态仓位**：理论金额 %s 元 · 策略限额 %s 元（%s %.0f%%）· 可用资金 %s 元 → 取最小 %s 元；按整手折 %s 份（实际投入 %s 元）。"
+                  % (fmt_money(metrics.get("raw_amount")), fmt_money(metrics.get("strategy_cap")),
+                     str(metrics.get("position_label") or "半仓"),
+                     safe_float(metrics.get("base_ratio"), 0.5) * 100,
+                     fmt_money(metrics.get("cash")), fmt_money(metrics.get("suggest_amount")),
+                     format(int(safe_float(metrics.get("suggest_qty"))), ","),
+                     fmt_money(metrics.get("actual_amount"))),
+                  "", "📊 **【仓位建议】基于当前%s及%s，建议动用%s资金，买入 %s 元。（若触发结构止损，最大亏损约 %s 元）**"
+                  % (str(metrics.get("regime") or "震荡期"), str(metrics.get("signal") or "缩量买点"),
+                     str(metrics.get("position_label") or "半仓"),
+                     fmt_money(metrics.get("suggest_amount")), fmt_money(metrics.get("actual_max_loss"))),
+                  "", rules.T_PLUS_ONE]
+            if tag:
+                L += ["", "🌟 **%s 下跌期封印已解除**：%s" %
+                      (tag, str(metrics.get("exhaustion_reason") or "衰竭豁免成立，当日恢复正常买点判定")),
+                      "🧱 止损位已强制设为最近 3 天最低点 %.4f，并据此重新以损定量。" % sup]
         if sig_type == "take_profit":
-            L += ["", "🎯 **动作**：浮盈已达止盈线 %+.2f%%，按波段计划清仓/减仓。" % float(cfg.get("take_profit_pct", 3)),
+            L += ["", "🎯 **动作**：浮盈已达%s止盈线 %+.2f%%，按波段计划清仓/减仓。" %
+                  ("上涨期放宽" if scene_tp > float(cfg.get("take_profit_pct", 3) or 3) else "", scene_tp),
                   "", "🔒 止盈触发后当天强制禁用全部做T提醒（清仓优先）。"]
         elif sig_type == "stop_loss":
             L += ["", "🎯 **动作**：浮亏已达止损线 %+.2f%%，按波段计划止损离场。" % float(cfg.get("stop_loss_pct", -2)),
                   "", "🔒 破位下跌严禁提示做T，当天强制禁用全部做T提醒。"]
+        elif sig_type == "structure_stop":
+            L += ["", "🚨 **【结构止损】现价 %.4f，已跌破支撑位 %.4f，建议立即清仓！**" % (price, sup),
+                  "", "🧱 绝对止损线 %.4f，破位已持续 %s 分钟未收回（确认阈值 %.0f 分钟），结构已破，不再等待。"
+                  % (a_stop, fmt_money(metrics.get("waited_min"), 1),
+                     float(cfg.get("break_confirm_minutes", 10) or 10)),
+                  "", "🔒 结构清仓触发后当天强制禁用全部做T提醒。"]
+        elif sig_type == "time_stop":
+            L += ["", "⏰ **【时间止损】现价 %.4f，买入次日 %s 仍未达止盈线 %+.2f%%，且未跌破支撑位 %.4f，建议平价或微亏出局。**"
+                  % (price, cfg.get("time_stop_clock", "14:45"), scene_tp, sup),
+                  "", "🧱 绝对止损线 %.4f；持有时间已满，按计划释放资金。" % a_stop,
+                  "", "🔒 清仓触发后当天强制禁用全部做T提醒。"]
+        elif sig_type == "absolute_stop":
+            L += ["", "🛑 **【绝对底线止损】现价 %.4f，浮亏 %s 已达 %+.2f%%，防跳空预案强制触发，建议立即清仓！**"
+                  % (price, fmt_pct(safe_float(metrics.get("pnl_pct"))),
+                     float(cfg.get("absolute_stop_pct", -3.0) or -3.0)),
+                  "", "🧱 结构支撑 %.4f / 绝对止损线 %.4f 已失守或跳空穿越，绝对底线优先于 10 分钟确认。" % (sup, a_stop),
+                  "", "🔒 强制清仓后当天禁用全部做T提醒。"]
         else:
             conds = "、".join("%s %s" % (k, "✓" if v else "✗") for k, v in metrics.items() if isinstance(v, bool))
             L += ["", "**买点依据**：" + (conds or "不破前30分钟低点 + 5分钟缩量 + 现价<VWAP"), "",
@@ -1209,7 +1955,8 @@ class SignalGuard:
         self.store.set(k, v)
 
     def _release(self, t, token, daily):
-        k, cur = self._k(daily, t), self.store.get(k, {}) or {}
+        k = self._k(daily, t)
+        cur = self.store.get(k, {}) or {}
         if isinstance(cur, dict) and cur.get("pending") == token:
             cur.pop("pending", None)
             cur.pop("pending_at", None)
@@ -1282,20 +2029,75 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         aux = fetch_aux(cfg)
         ff = fetch_fundflow(cfg)
         mctx = build_market_context(cfg, snap, bars, ff)
+        reg = (rules.detect_regime(bars, cfg, now) if cfg.get("regime_enabled", 1) else
+               {"regime": "shock", "label": "震荡期", "allow_buy": True,
+                "take_profit_pct": float(cfg.get("take_profit_pct", 3) or 3),
+                "exhaustion": {"enabled": False}, "reason": "场景自适应未启用，按震荡期执行"})
+        mctx = dict(mctx, regime=reg)
+        # ── v6：宏观与新闻风控（akshare 新闻 + 大模型情绪 + 双刹车） ──
+        sent = fetch_sentiment(cfg, store, now)
+        macro = build_macro_risk(cfg, snap, sent, now)
+        mctx = dict(mctx, macro_risk=macro)
+        res["macro"] = {"score": macro.get("score"), "engine": macro.get("engine"),
+                        "news_brake": macro["news_brake"], "crash_brake": macro["crash_brake"],
+                        "brake": macro["brake"], "reason": macro["reason"],
+                        "pct": macro.get("pct"), "news_count": macro["news_count"],
+                        "cctv": macro["cctv"]}
+        if macro["brake"]:
+            tk, why = g.try_acquire_daily(MACRO_BRAKE_TYPE)
+            if tk:
+                bt, bd = macro_brake_message(cfg, macro)
+                if push(cfg, bt, bd):
+                    g.mark_daily_sent(MACRO_BRAKE_TYPE, tk,
+                                      {"score": macro.get("score"), "reason": macro["reason"]})
+                    res["messages"].append("宏观风控刹车：已推送微信提醒，今日买入信号全部静默")
+                else:
+                    g.release_daily(MACRO_BRAKE_TYPE, tk)
+                    res["messages"].append("宏观风控刹车：微信提醒推送失败，锁已释放")
+            else:
+                res["messages"].append("宏观风控刹车：提醒今日已推送（%s）" % why)
         res["direction"] = {"fundflow_veto": mctx.get("fundflow_veto"),
                             "daily_block_long": mctx.get("daily_block_long"),
                             "main_net": (mctx.get("fundflow") or {}).get("main_net"),
                             "prev_avg": mctx.get("prev_avg"),
-                            "daily_down": mctx.get("daily_down")}
+                            "daily_down": mctx.get("daily_down"),
+                            "regime": reg.get("regime"), "regime_label": reg.get("label"),
+                            "take_profit_pct": reg.get("take_profit_pct"),
+                            "allow_buy": bool(reg.get("allow_buy")),
+                            "exhaustion": bool((reg.get("exhaustion") or {}).get("enabled")),
+                            "macro_brake": macro["brake"], "macro_score": macro.get("score"),
+                            "macro_engine": macro.get("engine"),
+                            "macro_news_brake": macro["news_brake"],
+                            "macro_crash_brake": macro["crash_brake"]}
         pos = store.get("position", {}) or {}
         pos = pos if isinstance(pos, dict) else {}
         state = store.snapshot()
         ev = evaluate(snap, minutes, pos, cfg, rules.decide_phase(state, cfg, now), now,
                       market_context=mctx)
         res["pnl"] = ev["pnl"]
-        r = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg,
+        # ── v4：结构止损状态机 + 以损定量计划 ──
+        struct0 = store.get(STRUCTURE_KEY, {}) or {}
+        struct0 = struct0 if isinstance(struct0, dict) else {}
+        struct, struct_sigs, snotes = step_structure(struct0, cfg, snap, bars, pos, now, regime=reg)
+        band_sigs = list(ev["signals"])
+        if cfg.get("structure_enabled", 1) and struct0.get("active") and not struct0.get("closed"):
+            band_sigs = [x for x in band_sigs if x.get("type") != "stop_loss"]
+            snotes.append("结构模型已接管止损：旧百分比止损静默，避免重复/冲突")
+        band_sigs += struct_sigs
+        sp = build_structure_plan(snap, bars, cfg, pos, now, regime=reg)
+        res["structure"] = {"support": sp["support"], "plan": sp["plan"],
+                            "state": struct, "regime": reg}
+        # 计时状态（破位起算时间）每轮落库；closed 只在信号推送成功后落库
+        tick_state = {k: v for k, v in struct.items()
+                      if k not in ("closed", "close_reason", "closed_at", "time_stop_done")}
+        for k in ("closed", "close_reason", "closed_at", "time_stop_done"):
+            if k in struct0:
+                tick_state[k] = struct0[k]
+        if tick_state != struct0:
+            store.set(STRUCTURE_KEY, tick_state)
+        r = rules.apply_rules(band_sigs, ev["t_signals"], state, cfg,
                               pnl_pct=ev["pnl"].get("pnl_pct"), now=now, market_context=mctx)
-        res["notes"] = ev["notes"] + r["notes"]
+        res["notes"] = ev["notes"] + snotes + r["notes"]
         res["phase"], res["safe_zone"], res["vetoes"] = r["phase"], r["safe_zone"], r.get("vetoes", [])
         res["messages"].append("规则判定：" + (r["phase_reason"] or ""))
         for s in r["band"] + r["t"]:
@@ -1306,6 +2108,21 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                 res["messages"].append("%s 跳过：%s" % (t, why))
                 continue
             met = (ev["buy_metrics"] or s.get("metrics") or {}) if t == "buy_point" else (s.get("metrics") or {})
+            met = dict(met)
+            if t in ("take_profit", "time_stop"):
+                met.setdefault("take_profit_pct", reg.get("take_profit_pct"))
+            if t == "buy_point":
+                if cfg.get("structure_enabled", 1):
+                    met.update({k: v for k, v in sp["support"].items()
+                                if k in ("today_low", "prev_low", "support", "abs_stop", "tick", "ticks")})
+                    met.update(sp["plan"])
+                    met["title_tag"] = sp.get("title_tag") or ""
+                    met["exhaustion_reason"] = sp.get("exhaustion_reason") or ""
+                    met["regime"] = reg.get("label") or "震荡期"
+                    if not sp["support"]["valid"] or not sp["plan"]["valid"]:
+                        res["messages"].append("买点静默：%s / %s" % (sp["support"]["reason"], sp["plan"]["reason"]))
+                        (g.release_daily if is_t else g.release)(t, tk)
+                        continue
             title, desp = render_message(cfg, t, snap, pos, aux, met, s.get("t_phase"))
             extra = {"time": now.strftime("%H:%M"), "price": snap.get("price"),
                      "qty": int(safe_float(met.get("suggest_qty"))), "type": t}
@@ -1314,6 +2131,10 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                 rules.record_signal(state, t, now=now, extra=extra)
                 store.set("signal_log", state.get("signal_log", []))
                 store.set("t_session:" + r["today"], state.get("t_session:" + r["today"], {}))
+                if t == "buy_point" and cfg.get("structure_enabled", 1):
+                    store.set(STRUCTURE_KEY, open_structure(cfg, snap, bars, pos, now, sp))
+                elif t in ("structure_stop", "time_stop", "absolute_stop"):
+                    store.set(STRUCTURE_KEY, struct)
                 res["signals"].append({"type": t, "pushed": True})
             else:
                 (g.release_daily if is_t else g.release)(t, tk)
@@ -1323,8 +2144,17 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         store.set("last_check", {"at": iso_cn(now), "price": snap.get("price"), "pct": snap.get("pct"),
                                  "vwap": minutes.get("vwap"), "source": snap.get("source"),
                                  "phase": r["phase"], "signals": res["signals"],
-                                 "direction": res["direction"], "notes": res["notes"][:12]})
+                                 "direction": res["direction"], "macro": res.get("macro"),
+                                 "notes": res["notes"][:12]})
         store.set("last_snapshot", snap)
+        # ── v6：盘前日报补发兜底（云端休眠导致 08:30 cron 漏跑时，首轮巡检补上） ──
+        try:
+            if _premarket_due(cfg, store, now):
+                sc = premarket_scan(cfg=cfg, store=store, now=now)
+                if sc.get("pushed"):
+                    res["messages"].append("盘前宏观情绪日报已补发推送（调度器漏跑兜底）")
+        except Exception as e:
+            LOG.warning("盘前日报兜底异常：%s", str(e)[:100])
     except Exception as e:
         LOG.exception("巡检未预期异常，已兜底")
         res["ok"], res["error"] = False, repr(e)
@@ -1361,12 +2191,30 @@ def start_scheduler(cfg=None, interval=None):
         except Exception:
             LOG.exception("后台巡检异常（已吞掉）")
 
+    def premarket():
+        """每日盘前宏观扫描（akshare 隔夜新闻 → 大模型情绪 → 日报推微信）。"""
+        try:
+            ok, why = rules.is_trading_day()
+            if not ok:
+                LOG.info("非交易日，跳过盘前宏观扫描：%s", why)
+                return
+            r = premarket_scan(cfg=cfg, check_window=False)
+            LOG.info("盘前宏观扫描：%s", r.get("reason"))
+        except Exception:
+            LOG.exception("盘前宏观扫描异常（已吞掉）")
+
     try:
         s = BackgroundScheduler(timezone="Asia/Shanghai", daemon=True)
     except TypeError:
         s = BackgroundScheduler(timezone="Asia/Shanghai")
     s.add_job(job, "interval", seconds=sec, id="etf_monitor", max_instances=1,
               coalesce=True, replace_existing=True)
+    try:
+        h, m = [int(x) for x in str(cfg.get("macro_scan_clock") or "08:30").split(":")[:2]]
+        s.add_job(premarket, "cron", hour=h, minute=m, day_of_week="mon-fri",
+                  id="macro_daily", max_instances=1, coalesce=True, replace_existing=True)
+    except Exception as e:
+        LOG.warning("盘前日报定时器注册失败：%s", e)
     try:
         s.start()
     except Exception as e:
