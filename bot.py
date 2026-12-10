@@ -102,6 +102,10 @@ DEFAULTS = {
     "reversal_bounce_pct": 3.0,         # 极值反转豁免：最新价自当日最低点反弹 > 3%
     "fundflow_veto_outflow": 150000000.0,  # 主力净流出额 > 1.5 亿元才可能否决
     "fundflow_require_below_vwap": 1,   # 且现价必须跌破当日 VWAP 才否决
+    # ── v9.1 防动态追跌 + 止损线冻结 ──
+    "chase_guard_enabled": 1,           # 1=启用防动态追跌（今低实时变化，禁止贴着最低点接飞刀）
+    "chase_bounce_pct": 0.5,            # 现价需严格 > Today_Low ×(1+0.5%) 才允许买入
+    "chase_guard_scope": "all",         # all=所有买入信号 / entry_only=仅空仓建仓买点
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -1603,9 +1607,12 @@ def evaluate(snap, minutes, position, cfg, t_context=None, now=None, market_cont
 
 
 # ══════════════════════════════════════════════════════════════════
-# 五·B、结构止损 + 以损定量仓位精算（v4）
-#     1) 支撑位 = max(今日最低价, 昨日最低价)
-#        绝对止损线 = 支撑位 - N 个最小变动价位（默认 2 × 0.001）
+# 五·B、结构止损 + 以损定量仓位精算（v4 → v9 修复极端行情 Bug）
+#     1) 支撑基准（v9）：今低 < 昨低 → 昨撑已破，只准用今低，严禁昨低；
+#                        今低 >= 昨低 → 今日撑住，用昨低更安全。
+#        绝对止损线 = 支撑基准 - N 个最小变动价位（默认 2 × 0.001）
+#        最终校验（强制）：绝对止损线 < 现价，否则买点强制静默（禁止接飞刀）
+#        ※ 旧口径 max(今低, 昨低) 在单边下跌时会让止损线高于现价，已废弃
 #     2) 建议买入金额 = 允许单笔最大亏损 / ((买入价 - 绝对止损线) / 买入价)
 #        超过「单笔最大买入限制」或可用资金则按上限提示，并按 100 份整手取整
 #     3) 卖出（T+1 才可卖）：破位 10 分钟未收回 / 次日 14:45 时间止损 / 浮亏 -3% 绝对底线
@@ -1615,13 +1622,25 @@ STRUCTURE_KEY = "structure_position"
 
 
 def compute_support(snap, bars, cfg, now=None):
-    """取今日/昨日最低价，返回支撑位与绝对止损线（纯计算，不联网）。"""
+    """v9 结构防线：取今日/昨日最低价，计算支撑基准与绝对止损线（纯计算，不联网）。
+
+    修复极端行情 Bug（今日不断创出新低、今低 < 昨低时取 max 会令止损线高于现价）：
+      · Today_Low <  Yesterday_Low → 昨日支撑已破、处于单边下跌，
+        **只允许 Today_Low 作为支撑基准，严禁使用 Yesterday_Low**。
+      · Today_Low >= Yesterday_Low → 今日撑住（今低尚未探到底），
+        取 Yesterday_Low 作为支撑基准更安全。
+    绝对止损线 = 支撑基准 - structure_stop_ticks × tick_size。
+    最终校验（强制）：绝对止损线必须严格 < 当前现价；否则 valid=False，
+    上游 run_once 会静默该买点（下跌动能极强、结构已破坏，禁止接飞刀）。
+    """
     now = now or now_cn()
     today = rules.today_key(now)
     snap = snap if isinstance(snap, dict) else {}
     bars = [b for b in (bars or []) if isinstance(b, dict) and safe_float(b.get("low")) > 0]
     out = {"valid": False, "date": today, "today_low": None, "prev_low": None,
-           "support": None, "abs_stop": None, "tick": 0.001, "ticks": 2, "reason": ""}
+           "support": None, "abs_stop": None, "tick": 0.001, "ticks": 2, "reason": "",
+           "basis": "", "basis_label": "", "yesterday_broken": False,
+           "price": None, "final_check": ""}
     today_low = safe_float(snap.get("low"))
     today_bar_low, prev_low = 0.0, 0.0
     for b in bars:
@@ -1642,15 +1661,115 @@ def compute_support(snap, bars, cfg, now=None):
     tick = safe_float(cfg.get("tick_size"), 0.001)
     tick = tick if tick > 0 else 0.001
     ticks = max(0, int(safe_float(cfg.get("structure_stop_ticks"), 2)))
-    support = max(today_low, prev_low)
+
+    # ── v9 支撑基准：今低破昨低时严禁使用昨低 ──
+    if today_low < prev_low:
+        support = today_low
+        out["basis"], out["basis_label"] = "today_low", "今低（昨撑已破，单边下跌）"
+        out["yesterday_broken"] = True
+    else:
+        support = prev_low
+        out["basis"], out["basis_label"] = "prev_low", "昨低（今日撑住，昨低更安全）"
     abs_stop = round(support - tick * ticks, 4)
-    out.update({"tick": tick, "ticks": ticks, "support": round(support, 4), "abs_stop": abs_stop})
+    price = safe_float(snap.get("price"))
+    out["price"] = round(price, 4) if price > 0 else None
+    out.update({"tick": tick, "ticks": ticks,
+                "support": round(support, 4), "abs_stop": abs_stop})
     if abs_stop <= 0:
         out["reason"] = "绝对止损线计算异常（≤0），买点强制静默"
         return out
+
+    # ── v9 最终校验（极重要）：绝对止损线必须严格小于现价 ──
+    if price <= 0:
+        out["final_check"] = "FAIL 现价不可得"
+        out["reason"] = "现价不可得，无法完成「绝对止损线 < 现价」最终校验，买点强制静默"
+        return out
+    # ── v9.1 防动态追跌（Today_Low 盘中实时下移，禁止贴着最低点接飞刀） ──
+    chase = chase_guard_check(price, today_low, cfg)
+    out["chase"] = chase
+    if chase["blocked"]:
+        out["final_check"] = "FAIL chase_guard"
+        out["reason"] = "%s（%s）" % (CHASE_LOG, chase["reason"])
+        return out
+    if abs_stop >= price:
+        out["final_check"] = "FAIL abs_stop %.4f >= price %.4f" % (abs_stop, price)
+        out["reason"] = ("绝对止损线 %.4f ≥ 现价 %.4f，下跌动能极强、结构已破坏，"
+                         "买点强制静默（禁止接飞刀）" % (abs_stop, price))
+        return out
+    out["final_check"] = "PASS abs_stop %.4f < price %.4f" % (abs_stop, price)
     out["valid"] = True
-    out["reason"] = "支撑位取今低 %.4f / 昨低 %.4f 较高者，减 %d × %.4f 最小变动价位" % (
-        today_low, prev_low, ticks, tick)
+    out["reason"] = ("支撑基准取%s %.4f（今低 %.4f / 昨低 %.4f），减 %d × %.4f → "
+                     "绝对止损线 %.4f < 现价 %.4f，最终校验通过"
+                     % (out["basis_label"], support, today_low, prev_low,
+                        ticks, tick, abs_stop, price))
+    return out
+
+
+def final_stop_check(s, price):
+    """v9 最终校验（供 build_structure_plan 在衰竭豁免 override 之后复查）。
+
+    绝对止损线必须严格小于现价；不满足则 valid=False 并写明原因。
+    """
+    s = s if isinstance(s, dict) else {}
+    # 前置校验（如 v9.1 防动态追跌）已判失败时保持原原因，不覆盖成 PASS
+    if s.get("valid") is False and str(s.get("final_check") or "").startswith("FAIL"):
+        return s
+    a, p = safe_float(s.get("abs_stop")), safe_float(price)
+    if p <= 0:
+        s["valid"] = False
+        s["final_check"] = "FAIL 现价不可得"
+        s["reason"] = (str(s.get("reason") or "") +
+                       "；现价不可得，无法完成最终校验，买点强制静默").lstrip("；")
+        return s
+    if a <= 0 or a >= p:
+        s["valid"] = False
+        s["final_check"] = ("FAIL abs_stop %.4f >= price %.4f" % (a, p)) if a > 0 else "FAIL abs_stop ≤ 0"
+        why = ("绝对止损线 %.4f ≥ 现价 %.4f，结构已破坏，买点强制静默（禁止接飞刀）" % (a, p)
+               if a > 0 else "绝对止损线无效，买点强制静默")
+        s["reason"] = (str(s.get("reason") or "") + "；" + why).lstrip("；")
+        return s
+    s["final_check"] = "PASS abs_stop %.4f < price %.4f" % (a, p)
+    return s
+
+
+CHASE_LOG = "防范单边下跌，现价距今日低点过近，已静默信号"
+
+
+def chase_guard_check(price, today_low, cfg):
+    """v9.1 防动态追跌：现价必须严格站上 Today_Low，且自今低反弹 > chase_bounce_pct%。
+
+    Today_Low 是盘中实时下移的动态值。若现价正处于/刚跌破今日最低点，说明仍在
+    单边下坠，必须静默任何买入信号（绝对不准接飞刀）。
+    """
+    p, lo = safe_float(price), safe_float(today_low)
+    thr = safe_float(cfg.get("chase_bounce_pct"), 0.5)
+    enabled = int(safe_float(cfg.get("chase_guard_enabled", 1), 1)) == 1
+    out = {"enabled": enabled, "blocked": False, "checked": False,
+           "price": round(p, 4) if p > 0 else None,
+           "today_low": round(lo, 4) if lo > 0 else None,
+           "need": 0.0, "bounce_pct": 0.0, "threshold_pct": thr, "reason": ""}
+    if not enabled:
+        out["reason"] = "防动态追跌已按配置关闭"
+        return out
+    if p <= 0 or lo <= 0:
+        out["blocked"], out["checked"] = True, False
+        out["reason"] = "现价或今日最低价不可得，无法完成防追跌校验，保守静默"
+        return out
+    need = round(lo * (1.0 + thr / 100.0), 4)
+    bounce = (p / lo - 1.0) * 100.0
+    out.update({"checked": True, "need": need, "bounce_pct": round(bounce, 4)})
+    # 整数化到 0.0001 元再比较，避免浮点误差把「正好 0.5%」误判为达标（必须严格 >）
+    p_i, lo_i, need_i = (int(round(x * 10000)) for x in (p, lo, need))
+    if p_i <= lo_i:
+        out["blocked"] = True
+        out["reason"] = "现价 %.4f ≤ 今日最低点 %.4f（仍在下坠/刚跌破）" % (p, lo)
+    elif p_i <= need_i:
+        out["blocked"] = True
+        out["reason"] = ("现价 %.4f 距今低 %.4f 仅反弹 %+.3f%%，需 > %.1f%%（即 > %.4f）"
+                         % (p, lo, bounce, thr, need))
+    else:
+        out["reason"] = ("现价 %.4f 距今低 %.4f 反弹 %+.3f%% > %.1f%%，防追跌校验通过"
+                         % (p, lo, bounce, thr))
     return out
 
 
@@ -1754,6 +1873,8 @@ def build_structure_plan(snap, bars, cfg, pos, now=None, regime=None):
         s["stop_override"] = True
         s["reason"] += "；【底部衰竭反转信号】止损位强制设为 3 天最低点 %.4f，已据此重算买入金额" % override
     price = safe_float((snap or {}).get("price"))
+    # v9：衰竭豁免 override 可能抬高止损线，统一做一次「止损线 < 现价」最终校验
+    s = final_stop_check(s, price)
     p = (plan_position(cfg, price, s.get("abs_stop") or 0, pos, reg) if s["valid"]
          else plan_position(cfg, price, 0, pos, reg))
     return {"enabled": bool(cfg.get("structure_enabled", 1)), "support": s, "plan": p,
@@ -1764,12 +1885,25 @@ def build_structure_plan(snap, bars, cfg, pos, now=None, regime=None):
 
 
 def open_structure(cfg, snap, bars, pos, now, sp):
-    """买点推送成功后建立结构持仓档案。"""
+    """买点推送成功后建立结构持仓档案，并立刻冻结那一刻的支撑基准与止损线。
+
+    v9.1：Today_Low 盘中会实时下移，防线必须在建仓瞬间冻结并写入 StateStore
+    （Supabase 的 structure_position 记录）。后续所有结构止损判断只与 frozen_*
+    字段对比，严禁再用实时刷新的 Today_Low；只有清仓后开启新一轮才重新冻结。
+    """
     s, p = sp["support"], sp["plan"]
+    frozen_support, frozen_abs_stop = s.get("support"), s.get("abs_stop")
     return {"active": True, "closed": False, "buy_date": rules.today_key(now),
             "opened_at": iso_cn(now), "buy_price": p["price"],
             "today_low": s.get("today_low"), "prev_low": s.get("prev_low"),
-            "support": s.get("support"), "abs_stop": s.get("abs_stop"),
+            "support": frozen_support, "abs_stop": frozen_abs_stop,
+            # ── v9.1 冻结防线（建仓瞬间快照，后续永不随行情刷新） ──
+            "frozen": True, "frozen_at": iso_cn(now), "frozen_price": p["price"],
+            "frozen_basis": s.get("basis"), "frozen_basis_label": s.get("basis_label"),
+            "frozen_today_low": s.get("today_low"), "frozen_prev_low": s.get("prev_low"),
+            "frozen_support": frozen_support, "frozen_abs_stop": frozen_abs_stop,
+            "frozen_tick": s.get("tick"), "frozen_ticks": s.get("ticks"),
+            "frozen_final_check": s.get("final_check"),
             "tick": s.get("tick"), "ticks": s.get("ticks"),
             "suggest_amount": p.get("suggest_amount"), "suggest_qty": p.get("suggest_qty"),
             "actual_amount": p.get("actual_amount"), "actual_max_loss": p.get("actual_max_loss"),
@@ -1808,8 +1942,17 @@ def step_structure(struct, cfg, snap, bars, pos, now=None, regime=None):
     price = safe_float((snap or {}).get("price"))
     cost = safe_float((pos or {}).get("cost")) or safe_float(st.get("buy_price"))
     pp = (price / cost - 1) * 100 if price > 0 and cost > 0 else None
-    abs_stop = safe_float(st.get("abs_stop"))
-    support = safe_float(st.get("support"))
+    # ── v9.1 防线冻结：只读建仓瞬间落库的 frozen_* 值，严禁用实时 Today_Low 重算 ──
+    # 旧档案（v9.1 前建仓）无 frozen 字段时回退到档案内的 abs_stop/support，
+    # 它们同样是建仓时写入的静态快照，不是实时行情。除非清仓开启新一轮，否则永不改变。
+    frozen = bool(st.get("frozen"))
+    abs_stop = ((safe_float(st.get("frozen_abs_stop")) if frozen else 0.0)
+                or safe_float(st.get("abs_stop")))
+    support = ((safe_float(st.get("frozen_support")) if frozen else 0.0)
+               or safe_float(st.get("support")))
+    if frozen and abs_stop > 0:
+        notes.append("防线已冻结（%s）：止损线 %.4f 不随实时今低变化"
+                     % (str(st.get("frozen_at") or "建仓时"), abs_stop))
     if today <= buy_date:
         notes.append("T+1 冻结：%s 买入的份额今日不可卖出，结构卖出信号静默" % buy_date)
         return st, sigs, notes
@@ -2223,6 +2366,9 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                                        "position": pos, "gap": gap})
         res["notes"] = ev["notes"] + snotes + r["notes"]
         res["phase"], res["safe_zone"], res["vetoes"] = r["phase"], r["safe_zone"], r.get("vetoes", [])
+        # v9.1：规则层防追跌静默也写进后台日志（notes 会随 last_check 落库）
+        if any(str(v.get("by")) == "chase_guard" for v in res["vetoes"]):
+            res["messages"].append(CHASE_LOG + "（规则层 P0.4-G 已静默买入信号）")
         res["messages"].append("规则判定：" + (r["phase_reason"] or ""))
         for s in r["band"] + r["t"]:
             t = str(s.get("type") or "")
@@ -2250,8 +2396,21 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                     met["title_tag"] = sp.get("title_tag") or ""
                     met["exhaustion_reason"] = sp.get("exhaustion_reason") or ""
                     met["regime"] = reg.get("label") or "震荡期"
-                    if not sp["support"]["valid"] or not sp["plan"]["valid"]:
-                        res["messages"].append("买点静默：%s / %s" % (sp["support"]["reason"], sp["plan"]["reason"]))
+                    # ── v9 P0.4-F 结构防线最终校验：绝对止损线必须严格小于现价 ──
+                    _px = safe_float(snap.get("price"))
+                    _abs = safe_float(sp["support"].get("abs_stop"))
+                    _bad_stop = (_px > 0 and _abs > 0 and _abs >= _px)
+                    if not sp["support"]["valid"] or not sp["plan"]["valid"] or _bad_stop:
+                        why = (str(sp["support"].get("reason") or "") if not sp["support"]["valid"]
+                               else str(sp["plan"].get("reason") or ""))
+                        if _bad_stop:
+                            why = ("绝对止损线 %.4f ≥ 现价 %.4f，下跌动能极强、结构已破坏，"
+                                   "买点强制静默（禁止接飞刀）" % (_abs, _px))
+                        res["messages"].append("买点静默：" + why)
+                        res["notes"].append("P0.4-F 结构防线最终校验：" + why)
+                        _chase = sp["support"].get("chase") or {}
+                        if _chase.get("blocked"):
+                            res["notes"].append(CHASE_LOG + "｜" + str(_chase.get("reason") or ""))
                         (g.release_daily if is_t else g.release)(t, tk)
                         continue
             title, desp = render_message(cfg, t, snap, pos, aux, met, s.get("t_phase"))
@@ -2263,7 +2422,14 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                 store.set("signal_log", state.get("signal_log", []))
                 store.set("t_session:" + r["today"], state.get("t_session:" + r["today"], {}))
                 if t == "buy_point" and cfg.get("structure_enabled", 1):
-                    store.set(STRUCTURE_KEY, open_structure(cfg, snap, bars, pos, now, sp))
+                    # v9.1：推送成功瞬间立刻冻结防线并落库（Supabase / StateStore）
+                    _fr = open_structure(cfg, snap, bars, pos, now, sp)
+                    store.set(STRUCTURE_KEY, _fr)
+                    res["notes"].append(
+                        "结构防线已冻结并写入数据库：基准 %s %.4f / 止损线 %.4f（后续不随实时今低变化）"
+                        % (str(_fr.get("frozen_basis_label") or "支撑基准"),
+                           safe_float(_fr.get("frozen_support")),
+                           safe_float(_fr.get("frozen_abs_stop"))))
                 elif t in ("structure_stop", "time_stop", "absolute_stop"):
                     store.set(STRUCTURE_KEY, struct)
                 res["signals"].append({"type": t, "pushed": True})

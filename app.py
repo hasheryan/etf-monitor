@@ -611,6 +611,14 @@ st.markdown('<div class="gate">'
 if ruled["market_context"].get("min_amount_block"):
     st.warning(rules.MIN_AMOUNT_UI)
 
+# ── v9：结构防线最终校验（止损线 ≥ 现价）静默提示，仅在禁止接飞刀时显示 ──
+if ruled["market_context"].get("stop_check_block"):
+    st.warning(rules.STOP_CHECK_UI)
+
+# ── v9.1：防动态追跌静默提示（现价贴着今日低点） ──
+if ruled["market_context"].get("chase_guard_block"):
+    st.warning(rules.CHASE_GUARD_UI)
+
 # ── 宏观与新闻风控状态条（v6：akshare 新闻 + 大模型情绪 + 双刹车 + 盘前日报） ──
 _ms = sent_u if isinstance(sent_u, dict) else {}
 _md = daily_u if isinstance(daily_u, dict) else {}
@@ -651,10 +659,13 @@ _pol = sp.get("policy") or {}
 _break_min = reg.get("break_buffer_min")
 _break_min = float(_break_min if _break_min is not None else (cfg.get("break_confirm_minutes", 10) or 10))
 if _s.get("valid"):
-    struct_left = "今低 %s / 昨低 %s 取高者 %.4f · 绝对止损线 %.4f（-%d × %.4f）" % (
+    struct_left = ("今低 %s / 昨低 %s → 基准取%s %.4f · 绝对止损线 %.4f（-%d × %.4f）"
+                   " · 最终校验通过（止损线 < 现价 %.4f）") % (
         esc(_s.get("today_low") or "—"), esc(_s.get("prev_low") or "—"),
-        bot.safe_float(_s.get("support")), bot.safe_float(_s.get("abs_stop")),
-        int(bot.safe_float(_s.get("ticks"), 2)), bot.safe_float(_s.get("tick"), 0.001))
+        esc(_s.get("basis_label") or "支撑基准"), bot.safe_float(_s.get("support")),
+        bot.safe_float(_s.get("abs_stop")),
+        int(bot.safe_float(_s.get("ticks"), 2)), bot.safe_float(_s.get("tick"), 0.001),
+        bot.safe_float(_s.get("price")))
 else:
     struct_left = "结构防线不可得：" + esc(_s.get("reason") or "")
 if _p.get("valid"):
@@ -666,13 +677,14 @@ else:
     struct_mid = "以损定量不可用：" + esc(_p.get("reason") or "")
 _buf_txt = "下跌期零缓冲" if _break_min <= 0 else "%.0f 分钟确认" % _break_min
 if struct.get("active") and not struct.get("closed"):
-    _st_txt = "持仓中 · %s 建仓 · 破位计时 %s · %s" % (
-        esc(struct.get("buy_date") or "—"), esc(struct.get("break_since") or "未破位"), _buf_txt)
+    _st_txt = "持仓中 · %s 建仓 · 破位计时 %s · %s%s" % (
+        esc(struct.get("buy_date") or "—"), esc(struct.get("break_since") or "未破位"), _buf_txt,
+        " · 🔒 防线已冻结" if struct.get("frozen") else "")
     _st_cls = "bad" if struct.get("break_since") else "ok"
 else:
     _st_txt, _st_cls = "暂无结构持仓 · " + _buf_txt, "ok"
 st.markdown('<div class="gate">'
-            '<div class="g-item"><span class="g-k">🧱 结构防线（今日低 / 昨日低取高者）</span>'
+            '<div class="g-item"><span class="g-k">🧱 结构防线（今低破昨低用今低 / 撑住用昨低）</span>'
             '<span class="g-v">%s</span></div>'
             '<div class="g-item"><span class="g-k">💵 以损定量仓位精算</span>'
             '<span class="g-v">%s</span></div>'
@@ -681,6 +693,25 @@ st.markdown('<div class="gate">'
 if _s.get("stop_override"):
     st.caption("🌟 【底部衰竭反转信号】止损位已强制设为最近 3 天最低点 %.4f，买入金额已据此重算。绝对底线 %+.1f%% 不受场景影响。"
                % (bot.safe_float(_s.get("abs_stop")), float(cfg.get("absolute_stop_pct", -3.0) or -3.0)))
+# ── v9.1：防动态追跌实时校验信息 + 冻结防线状态 ──
+_chase = _s.get("chase") or {}
+if _chase.get("checked"):
+    st.caption("🛑 防动态追跌：今低 %.4f / 现价 %.4f / 反弹 %+.3f%%（阈值 > %.1f%%）→ %s"
+               % (bot.safe_float(_chase.get("today_low")), bot.safe_float(_chase.get("price")),
+                  bot.safe_float(_chase.get("bounce_pct")), bot.safe_float(_chase.get("threshold_pct")),
+                  "通过" if not _chase.get("blocked") else "已静默买入信号"))
+if struct.get("active") and not struct.get("closed") and struct.get("frozen"):
+    st.caption("🔒 防线已冻结（%s）：止损线 %.4f 来自基准 %s，随持仓记录存入数据库；"
+               "后续结构止损只比这条线，不随实时今低变化，清仓开启新一轮才重算。"
+               % (esc(struct.get("frozen_at") or "建仓时"),
+                  bot.safe_float(struct.get("frozen_abs_stop")),
+                  esc(struct.get("frozen_basis_label") or "支撑基准")))
+# v9：计算层最终校验未通过时的显式提示（区分防追跌与止损线 ≥ 现价）
+_fc = str(_s.get("final_check") or "")
+if _fc.startswith("FAIL chase_guard") and not ruled["market_context"].get("chase_guard_block"):
+    st.warning(rules.CHASE_GUARD_UI + " " + str(_s.get("reason") or ""))
+elif _fc.startswith("FAIL") and not ruled["market_context"].get("stop_check_block"):
+    st.warning(rules.STOP_CHECK_UI + " " + str(_s.get("reason") or ""))
 
 st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
 tab1, tab2 = st.tabs(["分时图", "日K图"])

@@ -4,6 +4,8 @@
 优先级：P0 止盈止损清仓 > 做T；P0.5 资金流否决 + 日线方向过滤（v3 新增）；
 P0.4 宏观与新闻风控双刹车（v6）；P0.4-B 买点分级窗口（v7：空仓建仓 / 底仓做T）；
 P0.4-C 单边逼空屏蔽；P0.4-D 最小买入金额 3000（v8）；P0.4-E 跳空自动战术（v8）；
+P0.4-F 结构防线最终校验（v9）：绝对止损线必须严格 < 现价，否则静默买点、禁止接飞刀；
+P0.4-G 防动态追跌（v9.1）：现价须 > 今日低点且自今低反弹 > 0.5%，否则静默买入信号；
 P1 安全区间开区间；P2 当日任一波段信号全天禁做T；
 P3 单日动作锁；P4 波段窗口 10:00-14:50；P5 做T首动作仅上午、闭环仅下午；
 P6 正T/反T每日各 1 次。状态由调用方以 dict 传入，本模块不读写文件、不联网。
@@ -15,7 +17,7 @@ v7 买点分级（严格按「可用底仓数量」分流，两套窗口互斥�
   指数涨幅 > +3% 且价格一直运行在 VWAP 上方 → 全天屏蔽空仓建仓，防踏空追高。
 
 market_context 由 bot.build_market_context() 传入（已联网取数），本模块只做裁决：
-  fundflow_veto    : 主力资金净流出 → 强制静默买点 / 正T低吸
+  fundflow_veto    : 净流出 > 1.5 亿且现价跌破 VWAP → 静默买点 / 正T低吸
   daily_block_long : 现价跌破昨日均价且日线资金偏空 → 日内不做多（block）
   daily_downweight : 同上但采用降权模式（收紧量能与利润门槛，不直接屏蔽）
   block_close      : 是否连下午闭环接回也屏蔽（默认 0，闭环配对豁免）
@@ -49,7 +51,8 @@ BAND_CAPITAL = "💵 波段买点：使用「可用资金」建仓/加仓，与�
 FUND_VETO_NOTE = ("🛡️ 资金流否决器（v8）：只有「主力净流出额 > 1.5 亿元」且「现价跌破当日 VWAP」"
                   "双条件同时成立才否决买点/低吸；小额流出或价格强硬站在 VWAP 上方一律放行。")
 DAILY_FILTER_NOTE = "📉 日线方向向下（跌破昨日均价 + 日线资金偏空）时，日内不做多。"
-STRUCTURE_NOTE = ("🧱 结构止损：支撑位取今日低/昨日低较高者，绝对止损线 = 支撑位 - 2 个最小变动价位；"
+STRUCTURE_NOTE = ("🧱 结构止损（v9）：今低 < 昨低 → 昨撑已破，只准用今低作支撑基准，严禁昨低；"
+                  "今低 >= 昨低 → 今日撑住，用昨低更安全。绝对止损线 = 基准 - 2 个最小变动价位；"
                   "以损定量反推仓位，破位 10 分钟未收回 / 次日 14:45 未达止盈 / 浮亏 -3% 触发清仓（T+1 可卖）。")
 REGIME_NOTE = ("🎛️ 场景自适应：MA20 连续 3 天向上且收盘在其上 = 上涨期（止盈 +5%、买点放宽）；"
                "连续 3 天向下且收盘在其下 = 下跌期（禁止做多、破位零缓冲，仅衰竭豁免可解除封印）；其余 = 震荡期。")
@@ -74,6 +77,17 @@ REVERSAL_NOTE = ("🔄 短期极值反转豁免（防踏空 V 反转）：判定
                  "且最新价自当日最低点反弹 > 3%，则临时解除封印，允许 14:15 后建仓，推送附【极值反转豁免】。")
 GAP_MSG = "【跳空应对】今日跳空%+.2f%%，已自动调整战术/推迟建仓窗口并提高阈值。"
 REVERSAL_TAG = "【极值反转豁免】"
+# ── v9 常量：结构防线最终校验 ──
+STOP_CHECK_NOTE = ("🧱 结构防线最终校验（v9 防接飞刀）：发出买入信号前强制检查"
+                   "「绝对止损线 < 当前现价」；若止损线 >= 现价（下跌动能极强、结构已破坏），"
+                   "买点强制静默。今低 < 昨低时严禁拿昨低当支撑，避免止损线高于现价。")
+STOP_CHECK_UI = "⚠️ 绝对止损线 ≥ 现价，结构已破坏，已强制静默买点（禁止接飞刀）。"
+# ── v9.1 防动态追跌 ──
+CHASE_LOG = "防范单边下跌，现价距今日低点过近，已静默信号"
+CHASE_GUARD_NOTE = ("🛑 防动态追跌（v9.1）：今日最低点盘中实时下移，发出买入信号前必须校验"
+                    "「现价 > Today_Low」且「自今低反弹 > 0.5%」；贴着最低点或刚跌破即强制静默。"
+                    "建仓瞬间把支撑基准/止损线冻结写入持仓记录，后续结构止损只比冻结防线，绝不随实时今低变化。")
+CHASE_GUARD_UI = "⚠️ 防范单边下跌，现价距今日低点过近，已静默信号（禁止接飞刀）。"
 
 
 def gap_message(gap_pct):
@@ -326,6 +340,68 @@ def min_amount_check(sig, cfg):
                        % (format(amt, ",.2f"), format(thr, ",.0f")))
             if amt < thr else "建议买入 %s 元 ≥ %s 元，最小金额校验通过"
             % (format(amt, ",.2f"), format(thr, ",.0f"))}
+
+
+def stop_below_price_check(sig, sess=None):
+    """v9 P0.4-F：绝对止损线必须严格小于现价，否则强制静默买点（禁止接飞刀）。
+
+    仅在信号确实携带 abs_stop 数据时生效；纯规则层旧调用（metrics 为空）不受影响，
+    计算侧的最终校验由 bot.compute_support / final_stop_check 负责。
+    """
+    m = (sig or {}).get("metrics") if isinstance(sig, dict) else None
+    m = m if isinstance(m, dict) else {}
+    s = sess if isinstance(sess, dict) else {}
+    a = _as_float(m.get("abs_stop"), 0.0)
+    p = _as_float(m.get("price"), 0.0)
+    if p <= 0:
+        p = _as_float(s.get("price"), 0.0)
+    if a <= 0 or p <= 0:
+        return {"blocked": False, "checked": False, "abs_stop": a, "price": p,
+                "reason": "信号未携带绝对止损线/现价，规则层跳过（计算层 compute_support 已兜底）"}
+    if a >= p:
+        return {"blocked": True, "checked": True, "abs_stop": a, "price": p,
+                "reason": ("绝对止损线 %.4f ≥ 现价 %.4f，下跌动能极强、结构已破坏，"
+                           "买点强制静默（禁止接飞刀）" % (a, p))}
+    return {"blocked": False, "checked": True, "abs_stop": a, "price": p,
+            "reason": "绝对止损线 %.4f < 现价 %.4f，最终校验通过" % (a, p)}
+
+
+def chase_guard_gate(sess, cfg):
+    """v9.1 P0.4-G 防动态追跌：现价须严格 > Today_Low，且自今低反弹 > 0.5%。
+
+    Today_Low 盘中实时下移；贴着最低点或刚跌破说明仍在单边下坠，禁止接飞刀。
+    数据不可得时规则层跳过（由 bot.compute_support 保守兜底），避免误伤纯规则调用。
+    """
+    s = sess if isinstance(sess, dict) else {}
+    p = _as_float(s.get("price"), 0.0)
+    lo = _as_float(s.get("day_low"), 0.0)
+    thr = _as_float(cfg.get("chase_bounce_pct", 0.5), 0.5)
+    enabled = int(_as_float(cfg.get("chase_guard_enabled", 1), 1)) == 1
+    scope = str(cfg.get("chase_guard_scope") or "all").lower()
+    out = {"enabled": enabled, "blocked": False, "checked": False, "scope": scope,
+           "price": p, "day_low": lo, "need": 0.0, "bounce_pct": 0.0,
+           "threshold_pct": thr, "reason": ""}
+    if not enabled:
+        out["reason"] = "防动态追跌已按配置关闭"
+        return out
+    if p <= 0 or lo <= 0:
+        out["reason"] = "现价/今日低点不可得，规则层跳过（计算层兜底）"
+        return out
+    need = round(lo * (1.0 + thr / 100.0), 4)
+    bounce = (p / lo - 1.0) * 100.0
+    out.update({"checked": True, "need": need, "bounce_pct": round(bounce, 4)})
+    # 整数化到 0.0001 元再比较，避免浮点误差把「正好 0.5%」误判为达标（必须严格 >）
+    p_i, lo_i, need_i = (int(round(x * 10000)) for x in (p, lo, need))
+    if p_i <= lo_i:
+        out["blocked"] = True
+        out["reason"] = "现价 %.4f ≤ 今日最低点 %.4f（仍在下坠/刚跌破）" % (p, lo)
+    elif p_i <= need_i:
+        out["blocked"] = True
+        out["reason"] = ("现价 %.4f 距今低 %.4f 仅反弹 %+.3f%%，需 > %.1f%%（即 > %.4f）"
+                         % (p, lo, bounce, thr, need))
+    else:
+        out["reason"] = "现价 %.4f 已自今低反弹 %+.3f%% > %.1f%%，防追跌校验通过" % (p, bounce, thr)
+    return out
 
 
 def extreme_reversal_exemption(sess, cfg, regime=None):
@@ -714,8 +790,9 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     mode = position_mode(state, session, market_context)
     sess = session_snapshot(session, market_context)
     sq = squeeze_check(sess, cfg)
+    cg = chase_guard_gate(sess, cfg)
     win_ok, win_why = entry_window(mode, cfg, now)
-    gap, gap_raw, min_hits = g["gap"], g.get("gap_raw") or {}, []
+    gap, gap_raw, min_hits, stop_hits, chase_hits = g["gap"], g.get("gap_raw") or {}, [], [], []
     notes.append("买点分级：%s → %s" % (
         "空仓建仓（底仓=0，只做隔夜）" if mode == "empty" else "底仓做T（底仓>0，日内闭环）",
         win_why))
@@ -800,6 +877,20 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
             continue
         if gg["reversal_exempt"]:
             notes.append("P0.4-E 极值反转豁免已解除防接飞刀的极度缩量门槛（14:15 时间铁律不变）")
+        # ── v9 P0.4-F 结构防线最终校验：发出买入信号前的最后一道 ──
+        fchk = stop_below_price_check(s, sess)
+        if fchk["blocked"]:
+            notes.append("P0.4-F 结构防线最终校验：" + fchk["reason"])
+            vetoes.append({"type": "buy_point", "by": "abs_stop_above_price",
+                           "reason": fchk["reason"]})
+            stop_hits.append(fchk["reason"])
+            continue
+        # ── v9.1 P0.4-G 防动态追跌（今日低点实时变化，禁止贴着最低点接飞刀） ──
+        if cg["blocked"]:
+            notes.append("P0.4-G 防动态追跌：买入信号已静默（" + cg["reason"] + "）")
+            vetoes.append({"type": "buy_point", "by": "chase_guard", "reason": cg["reason"]})
+            chase_hits.append(cg["reason"])
+            continue
         notes.append("P0.4-B 尾盘建仓放行：" + tail_why + "；" + win_why)
         s["gap_note"] = gap["message"]
         s["reversal_tag"] = REVERSAL_TAG if g["extreme_reversal"] else ""
@@ -857,6 +948,14 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
         if t not in T_SIGNALS:
             continue
         if t == "t_buy":
+            # ── v9.1 P0.4-G：scope=all 时新发起的正T低吸同样受防追跌约束 ──
+            # 下午「闭环配对接回」是上午高抛后的配对必需动作，不算接飞刀建仓，豁免。
+            is_pair_now = (ph["phase"] == "close" and t == ph["close_action"])
+            if cg["blocked"] and cg["scope"] == "all" and not is_pair_now:
+                notes.append("P0.4-G 防动态追跌：正T低吸已静默（" + cg["reason"] + "）")
+                vetoes.append({"type": "t_buy", "by": "chase_guard", "reason": cg["reason"]})
+                chase_hits.append(cg["reason"])
+                continue
             chk2 = min_amount_check(s, cfg)
             if chk2["blocked"]:
                 notes.append("P0.4-D 最小买入金额限制：正T低吸被静默 — " + chk2["reason"])
@@ -923,6 +1022,10 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
         out_t.append(item)
     if not out_t and t_signals and allowed:
         notes.append("做T未产生信号：指标或利润门槛未达标")
+    # v9.1：只要本轮有买入信号被静默、且防追跌条件成立，后台日志统一记录原文
+    # （覆盖 tail_confirm / 窗口 / 闸门等先于 P0.4-G 拦下的路径）
+    if cg["blocked"] and any(str(v.get("type")) in ("buy_point", "t_buy") for v in vetoes):
+        notes.append(CHASE_LOG + "（" + cg["reason"] + "）")
     return {"band": band, "t": out_t, "notes": notes, "phase": ph["phase"],
             "phase_reason": ph["reason"], "t_context": t_context,
             "today": today, "sent_today": sorted(sent), "safe_zone": safe_ok,
@@ -943,6 +1046,13 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                            "min_amount_block": bool(min_hits),
                            "min_amount_hits": min_hits,
                            "min_amount_reason": min_hits[0]["reason"] if min_hits else "",
+                           "stop_check_block": bool(stop_hits),
+                           "stop_check_reason": stop_hits[0] if stop_hits else "",
+                           "chase_guard_block": bool(chase_hits),
+                           "chase_guard_reason": chase_hits[0] if chase_hits else "",
+                           "chase_bounce_pct": cg["threshold_pct"],
+                           "chase_bounce_actual": cg["bounce_pct"],
+                           "chase_day_low": cg["day_low"],
                            "gap_mode": gap["mode"], "gap_pct": gap["gap_pct"],
                            "gap_label": gap["label"], "gap_message": gap["message"],
                            "gap_block_t_buy": gap["block_t_buy"],
@@ -1007,6 +1117,8 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
                  else "底仓做T（底仓>0，日内闭环）",
                  entry_window(position_mode(state), cfg, now)[1]),
              "💵 最小买入金额：%s 元（最终建议金额低于此值静默）" % _as_float(cfg.get("min_buy_amount", 3000.0), 3000.0),
+             "🛑 防动态追跌：现价需严格 > 今日低点 ×(1+%.1f%%)，否则静默买入信号" % _as_float(
+                 cfg.get("chase_bounce_pct", 0.5), 0.5),
              "🔄 极值反转豁免：振幅 >%.1f%% 且自最低点反弹 >%.1f%% → %s（仅 %s 后建仓）" % (
                  _as_float(cfg.get("reversal_amplitude_pct", 5.0), 5.0),
                  _as_float(cfg.get("reversal_bounce_pct", 3.0), 3.0),
@@ -1014,7 +1126,7 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
                  cfg.get("empty_entry_open", "14:15")),
              FUND_VETO_NOTE, DAILY_FILTER_NOTE,
              REGIME_NOTE, STRUCTURE_NOTE, MACRO_NOTE, WINDOW_NOTE, SQUEEZE_NOTE,
-             MIN_AMOUNT_NOTE, GAP_NOTE, REVERSAL_NOTE,
+             MIN_AMOUNT_NOTE, GAP_NOTE, REVERSAL_NOTE, STOP_CHECK_NOTE, CHASE_GUARD_NOTE,
              "波段窗口 %s-%s；做T首动作 %s-%s；闭环 %s-%s" % (
                  cfg.get("band_signal_open", "10:00"), cfg.get("band_signal_close", "14:50"),
                  cfg.get("t_first_start", "10:00"), cfg.get("t_first_end", "11:30"),
