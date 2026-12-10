@@ -1,4 +1,4 @@
-# ETF Monitor / Streamlit Community Cloud
+# ETF Monitor / Streamlit Community Cloud（v3）
 # 所有依赖均为纯 Python 包，可直接由 Streamlit Cloud 构建
 streamlit>=1.30,<3
 pandas>=1.5,<3
@@ -9,4 +9,4 @@ apscheduler>=3.10,<4
 chinese-calendar>=1.9,<2
 tinydb>=4.8,<5
 pytz>=2023.3
-streamlit-autorefresh
+streamlit-autorefresh>=1.0.1,<2

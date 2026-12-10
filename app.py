@@ -1,6 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Streamlit Community Cloud 入口：暗黑响应式看板 + Plotly 分时/日K + 持仓录入 +
-做T账本 + APScheduler 后台巡检。状态由 bot.StateStore 持久化，无绝对路径。"""
+"""Streamlit Community Cloud 入口（v3）。
+
+升级要点：
+· 顶部「连接状态」红绿灯：真实探测 Supabase 读+写权限（15 秒缓存）
+· 持仓 / 账本每次保存立刻写云端，打开页面优先从云端读取
+· 分时图 / 日K图 合并进 st.tabs 标签页
+· streamlit-autorefresh 每 3 秒自动刷新（带可记忆开关，录入表单时可关闭）
+· 05 资讯与外围 / 06 规则状态与监控日志 前端隐藏（后台仍计算）
+· 行情看板新增紧凑「方向闸门」状态条（资金流否决器 + 日线方向）
+状态由 bot.StateStore 持久化，路径全部相对推导，无本机绝对路径。
+"""
 from __future__ import annotations
 import datetime as dt, html, threading
 import plotly.graph_objects as go
@@ -8,12 +17,10 @@ import streamlit as st
 from plotly.subplots import make_subplots
 import bot
 import signal_rules as rules
-from streamlit_autorefresh import st_autorefresh
 
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
 st.set_page_config(page_title="ETF 智能监控台", page_icon="📡", layout="wide",
                    initial_sidebar_state="collapsed")
-st_autorefresh(interval=3000, limit=None, key="realtime_refresh")
 
 CSS = """<style>
 :root{--bg:#0A0D13;--panel:#11151D;--panel2:#151A24;--line:#1E2430;--txt:#E8ECF4;
@@ -24,11 +31,25 @@ html,body,.stApp{background:var(--bg)!important;color:var(--txt)!important}
 h1,h2,h3,h4,p,div,span,label{color:var(--txt)}
 .brand{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:6px}
 .brand h1{font-size:22px;font-weight:650;margin:0}.brand .sub{font-size:12px;color:var(--muted);letter-spacing:1.5px}
-.badges{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 22px}
+.badges{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
 .badge{font-size:11px;padding:5px 11px;border:1px solid var(--line);border-radius:999px;
 color:var(--muted);background:var(--panel)}.badge b{color:var(--txt);font-weight:550}
 .badge.on{border-color:rgba(34,197,139,.5);color:var(--green)}
 .badge.off{border-color:rgba(255,92,92,.45);color:var(--red)}
+.conn{display:flex;align-items:center;gap:14px;border-radius:12px;padding:14px 18px;margin:6px 0 18px;border:1px solid}
+.conn.ok{background:linear-gradient(90deg,rgba(34,197,139,.13),rgba(34,197,139,.02));border-color:rgba(34,197,139,.45)}
+.conn.bad{background:linear-gradient(90deg,rgba(255,92,92,.15),rgba(255,92,92,.02));border-color:rgba(255,92,92,.5)}
+.conn .pulse{width:14px;height:14px;border-radius:50%;flex:0 0 14px}
+.conn.ok .pulse{background:var(--green);box-shadow:0 0 0 4px rgba(34,197,139,.16),0 0 16px rgba(34,197,139,.8);animation:bp 1.9s ease-in-out infinite}
+.conn.bad .pulse{background:var(--red);box-shadow:0 0 0 4px rgba(255,92,92,.16),0 0 16px rgba(255,92,92,.8);animation:br 1s ease-in-out infinite}
+@keyframes bp{0%,100%{box-shadow:0 0 0 4px rgba(34,197,139,.16),0 0 12px rgba(34,197,139,.6)}50%{box-shadow:0 0 0 8px rgba(34,197,139,.06),0 0 22px rgba(34,197,139,.95)}}
+@keyframes br{0%,100%{opacity:1}50%{opacity:.45}}
+.conn-txt{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
+.conn-txt b{font-size:14px;letter-spacing:.6px}
+.conn.ok .conn-txt b{color:var(--green)}.conn.bad .conn-txt b{color:var(--red)}
+.conn-txt span{font-size:11px;color:var(--muted);line-height:1.5}
+.conn-tag{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;
+padding:4px 10px;white-space:nowrap;background:var(--panel)}
 .section{font-size:11px;letter-spacing:2px;color:var(--muted);margin:28px 0 12px;
 border-left:2px solid var(--gold);padding-left:10px}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
@@ -45,20 +66,29 @@ border-radius:14px;padding:20px 22px;margin:12px 0 4px}
 .levels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
 .level{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 16px}
 .level .k{font-size:11px;color:var(--muted)}.level .v{font-size:18px;font-weight:600;margin-top:6px}
+.gate{display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:stretch;margin-top:12px}
+.g-item{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+display:flex;flex-direction:column;gap:6px}
+.g-item .g-k{font-size:11px;color:var(--muted)}.g-item .g-v{font-size:13px;font-weight:550;line-height:1.5}
+.g-verdict{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 18px;
+display:flex;align-items:center;font-size:13px;font-weight:600;white-space:nowrap}
+.g-verdict.ok{color:var(--green);border-color:rgba(34,197,139,.4)}
+.g-verdict.bad{color:var(--red);border-color:rgba(255,92,92,.45)}
 .chart-hint{font-size:11px;color:var(--muted);margin:6px 0 2px}
-.news{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 16px;
-margin-bottom:9px;font-size:13px;line-height:1.6}.news .t{color:var(--muted);font-size:11px;margin-right:8px}
 .logs{font-size:12px;color:var(--muted);line-height:1.9}.logs b{color:var(--txt);font-weight:500}
 .note{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 16px;
 font-size:12px;color:var(--muted);line-height:1.85;margin-top:10px}
 .foot{color:#4E5566;font-size:11px;text-align:center;margin-top:44px;line-height:1.8}
 div[data-testid="stFormSubmitButton"]>button,div[data-testid="stButton"]>button{
 background:var(--panel2)!important;border:1px solid var(--line)!important;color:var(--txt)!important;border-radius:8px!important}
+div[data-testid="stTabs"] button{font-size:13px!important;font-weight:550!important}
 @media (max-width:820px){.grid{grid-template-columns:repeat(2,1fr);gap:10px}
-.levels{grid-template-columns:1fr}.stat{min-height:92px;padding:13px}.stat .value{font-size:21px}
+.levels,.gate{grid-template-columns:1fr}.g-verdict{justify-content:center}
+.stat{min-height:92px;padding:13px}.stat .value{font-size:21px}
 .pnl .value{font-size:31px}.main .block-container{padding:12px 12px 48px}.brand h1{font-size:19px}}
 </style>"""
 st.markdown(CSS, unsafe_allow_html=True)
+
 
 def _kw(widget):
     try:
@@ -69,31 +99,63 @@ def _kw(widget):
         pass
     return {"use_container_width": True}
 
+
 _btn = lambda: _kw(st.button)
 _sub = lambda: _kw(st.form_submit_button)
 _cht = lambda: _kw(st.plotly_chart)
 esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+
+
 def tone(v):
     try:
         x = float(v)
     except Exception:
         return "flat"
     return "up" if x > 0 else "down" if x < 0 else "flat"
+
+
 def fm(v):
     try:
         return "{:,.2f}".format(float(v))
     except Exception:
         return "--"
+
+
 def fp(v):
     try:
         return "%+.2f%%" % float(v)
     except Exception:
         return "--"
 
+
+def _qp_get(name, default="1"):
+    """读取 URL 参数（整页 reload 后仍保留，用于记住自动刷新开关）。"""
+    try:
+        return str(st.query_params.get(name, default))
+    except Exception:
+        try:
+            return str(st.experimental_get_query_params().get(name, [default])[0])
+        except Exception:
+            return default
+
+
+def _qp_set(name, value):
+    try:
+        st.query_params[name] = str(value)
+        return
+    except Exception:
+        pass
+    try:
+        st.experimental_set_query_params(**{name: str(value)})
+    except Exception:
+        pass
+
+
 PLOT_CONFIG = {"displayModeBar": True, "scrollZoom": True, "responsive": True,
                "displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"]}
 BG, GRID, TXT, MUTED = "#0A0D13", "#1E2430", "#E8ECF4", "#8B93A7"
 RED, GREEN, GOLD, BLUE = "#FF5C5C", "#22C58B", "#FFC94D", "#5B8CFF"
+
 
 def _style(fig, h, left, right=""):
     fig.update_layout(template="plotly_dark", paper_bgcolor=BG, plot_bgcolor=BG,
@@ -109,6 +171,7 @@ def _style(fig, h, left, right=""):
         fig.add_annotation(xref="paper", yref="paper", x=1, y=1.06, text=right, showarrow=False,
                            font=dict(size=10, color=MUTED), xanchor="right")
 
+
 def _axes(fig, xs):
     c = dict(showgrid=True, gridcolor=GRID, gridwidth=1, zeroline=False, linecolor=GRID,
              tickfont=dict(color=MUTED, size=10), showline=True, linewidth=1, nticks=8)
@@ -117,6 +180,7 @@ def _axes(fig, xs):
         fig.update_xaxes(**cat, **c, row=r, col=1)
         fig.update_yaxes(showgrid=True, gridcolor=GRID, gridwidth=1, zeroline=False,
                          linecolor=GRID, tickfont=dict(color=MUTED, size=10), row=r, col=1)
+
 
 def _near(xs, hhmm):
     try:
@@ -133,6 +197,7 @@ def _near(xs, hhmm):
             best, idx = d, i
     return idx
 
+
 def _marks(state, today):
     out = []
     log = state.get("signal_log") or []
@@ -147,6 +212,7 @@ def _marks(state, today):
         out.append({"time": at[11:16], "type": t, "label": rules.SIGNAL_LABELS.get(t, t),
                     "price": i.get("price"), "buy": t in ("buy_point", "t_buy")})
     return out[-30:]
+
 
 def build_intraday(minutes, state, today):
     rows = (minutes or {}).get("rows") or []
@@ -189,6 +255,7 @@ def build_intraday(minutes, state, today):
     _style(fig, 450, "分时 · 白线价格 / 黄线 VWAP", "共 %d 条 · 双指缩放" % len(rows))
     return fig
 
+
 def _ma(vals, n):
     out, s = [None] * len(vals), 0.0
     for i, v in enumerate(vals):
@@ -198,6 +265,7 @@ def _ma(vals, n):
         if i >= n - 1:
             out[i] = s / n
     return out
+
 
 def build_daily(bars):
     if not bars or len(bars) < 2:
@@ -223,6 +291,7 @@ def build_daily(bars):
     _axes(fig, xs)
     _style(fig, 470, "日K · MA5 / MA10 / MA20", "近 %d 个交易日 · 双指缩放" % len(bars))
     return fig
+
 
 def summarize_ledger(entries, base_qty, base_cost, fee=12.0):
     sell, buy, rounds = [], [], []
@@ -259,6 +328,7 @@ def summarize_ledger(entries, base_qty, base_cost, fee=12.0):
             "new_cost": round(max(0.0001, (bc * bq - net) / bq) if bq > 0 else bc, 4),
             "pending_sell": sell, "pending_buy": buy}
 
+
 @st.cache_resource(show_spinner=False)
 def _engine():
     c = bot.load_config()
@@ -279,27 +349,44 @@ def _engine():
         pass
     return {"scheduler": s is not None, "at": bot.iso_cn()}
 
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _db_health():
+    """真实探测 Supabase 读+写权限；结果缓存 15 秒，配合 3 秒刷新不压库。"""
+    try:
+        return bot.StateStore(bot.load_config()).health_check()
+    except Exception as e:
+        return False, "探测异常：" + str(e)[:120]
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _market(symbol):
+    """行情缓存 60 秒：页面每 3 秒重绘，但不会每 3 秒打一次接口。"""
     c = bot.load_config()
-    out = []
-    for fn in (bot.fetch_snapshot, bot.fetch_minutes, bot.fetch_daily, bot.fetch_aux):
+    def safe(fn, *args):
         try:
-            out.append(fn(c))
+            return fn(*args)
         except Exception:
-            out.append(None)
-    return (out[0] or {}, out[1] or {"rows": [], "vwap": None},
-            out[2] or [], out[3] or {"sox_change": None, "news": [], "stale": True})
+            return None
+    snap = safe(bot.fetch_snapshot, c) or {}
+    minutes = safe(bot.fetch_minutes, c, snap) or {"rows": [], "vwap": None}
+    bars = safe(bot.fetch_daily, c) or []
+    aux = safe(bot.fetch_aux, c) or {"sox_change": None, "news": [], "stale": True}
+    ff = safe(bot.fetch_fundflow, c) or {"available": False, "main_net": None,
+                                        "main_net_daily": None, "reason": "资金流接口异常"}
+    return snap, minutes, bars, aux, ff
+
 
 cfg = bot.load_config()
 store = bot.StateStore(cfg)
-state = store.snapshot() or {}
+state = store.snapshot() or {}          # 云端优先读取
+db_ok, db_msg = _db_health()            # 红绿指示灯（真实读写探测）
 today = rules.today_key()
 pos = state.get("position") or {}
 pos = pos if isinstance(pos, dict) else {}
 qty, cost, cash = int(bot.safe_float(pos.get("qty"))), bot.safe_float(pos.get("cost")), bot.safe_float(pos.get("cash"))
 eng = _engine()
-snap, minutes, bars, aux = _market(str(cfg.get("symbol")))
+snap, minutes, bars, aux, ff = _market(str(cfg.get("symbol")))
 if not snap:
     cached = state.get("last_snapshot") or {}
     if isinstance(cached, dict) and cached.get("price"):
@@ -313,23 +400,37 @@ tp, sl = float(cfg.get("take_profit_pct", 3)), float(cfg.get("stop_loss_pct", -2
 tp_price, sl_price = (cost * (1 + tp / 100) if cost else None), (cost * (1 + sl / 100) if cost else None)
 to_tp = (tp_price / price - 1) * 100 if tp_price and price else None
 to_sl = (sl_price / price - 1) * 100 if sl_price and price else None
-ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg, rules.decide_phase(state, cfg))
-ruled = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg, pnl_pct=pp)
+mctx = bot.build_market_context(cfg, snap, bars, ff)     # 方向闸门（后台计算）
+ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg,
+                  rules.decide_phase(state, cfg), market_context=mctx)
+ruled = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg,
+                          pnl_pct=pp, market_context=mctx)   # 后台计算，前端不展示
 
 st.markdown('<div class="brand"><h1>ETF 智能监控台</h1><span class="sub">%s · %s · @YHX Design</span></div>'
             % (esc(cfg.get("symbol")), esc(cfg.get("symbol_name"))), unsafe_allow_html=True)
+
+# ── 顶部显眼「连接状态」指示灯（绿=Supabase 读写正常 / 红=未连接或不可写） ──
+read_src = "本次读取：Supabase 云端" if store.last_snapshot_source == "supabase" else "本次读取：本地 JSON 降级"
+conn_html = ('<div class="conn %s"><span class="pulse"></span><div class="conn-txt">'
+             '<b>%s</b><span>%s</span></div><span class="conn-tag">%s</span></div>') % (
+    "ok" if db_ok else "bad",
+    "● 数据库连接正常 · 持仓已云端持久化" if db_ok else "● 数据库未连接 · 持仓可能丢失",
+    esc(db_msg), esc(read_src))
+st.markdown(conn_html, unsafe_allow_html=True)
+
 trade_ok, trade_why = rules.in_monitor_window(cfg)
 hb = state.get("heartbeat") or {}
 cloud = bool(cfg.get("supabase_url") and cfg.get("supabase_key"))
 send = bool(cfg.get("sendkey")) and not str(cfg.get("sendkey")).startswith("YOUR_")
 badges = [("on" if trade_ok else "off", "交易时段 <b>%s</b>" % ("在线" if trade_ok else esc(trade_why))),
           ("on" if eng["scheduler"] else "off", "后台监控 <b>%s</b>" % ("运行中" if eng["scheduler"] else "降级唤醒")),
-          ("on" if cloud else "off", "云端数据库 <b>%s</b>" % ("Supabase" if cloud else "本地 JSON")),
+          ("on" if cloud and db_ok else "off", "云端数据库 <b>%s</b>" % ("Supabase" if cloud and db_ok else "未连接")),
           ("on" if send else "off", "微信推送 <b>%s</b>" % ("已配置" if send else "未配置")),
           ("", "心跳 <b>%s</b>" % esc((hb.get("at") if isinstance(hb, dict) else "") or "—")[-8:])]
 st.markdown('<div class="badges">%s</div>' % "".join(
     '<span class="badge %s">%s</span>' % (c, t) for c, t in badges), unsafe_allow_html=True)
-c1, c2, _ = st.columns([1, 1, 4])
+
+c1, c2, c3 = st.columns([1, 1, 4])
 with c1:
     if st.button("🔄 刷新行情", **_btn()):
         st.cache_data.clear()
@@ -345,7 +446,23 @@ with c2:
                 st.error("巡检异常已兜底：" + esc(r.get("error")))
         except Exception as e:
             st.error("巡检失败：" + esc(e))
-st.caption("⚡ 立即巡检会忽略交易时段并可能真实推送微信；行情缓存 60 秒，点刷新可强制更新。")
+with c3:
+    auto_default = _qp_get("auto", "1") != "0"
+    auto_on = st.toggle("⏱ 自动刷新（3 秒）", value=auto_default, key="auto_refresh_toggle",
+                        help="录入持仓时建议先关闭，避免未提交的输入被自动刷新重置")
+    if auto_on != auto_default:
+        _qp_set("auto", "1" if auto_on else "0")
+        st.rerun()
+    if auto_on:
+        try:
+            from streamlit_autorefresh import st_autorefresh
+            try:
+                st_autorefresh(interval=3000, limit=None, debounce=True, key="etf_autorefresh")
+            except TypeError:
+                st_autorefresh(interval=3000, limit=None, key="etf_autorefresh")
+        except Exception as e:
+            st.caption("自动刷新组件未就绪，请手动点「🔄 刷新行情」。（%s）" % esc(str(e)[:60]))
+st.caption("⚡ 立即巡检会忽略交易时段并可能真实推送微信；页面每 3 秒重绘，行情缓存 60 秒保护接口；录入持仓前可关闭自动刷新。")
 
 st.markdown('<div class="section">01 / 行情看板</div>', unsafe_allow_html=True)
 cards = [("现价", "%.4f" % price if price else "—", tone(pct),
@@ -369,22 +486,58 @@ st.markdown('<div class="levels"><div class="level"><div class="k">距止盈线 
                sl, sl_price or 0, ("尚有 " + fp(to_sl)) if to_sl is not None else "未录入成本"),
             unsafe_allow_html=True)
 
+# ── 方向闸门状态条（资金流否决器 + 日线方向，紧凑一行，不新增大面板） ──
+ff = ff if isinstance(ff, dict) else {}
+_main_net = bot._num(ff.get("main_net"))
+if not ff.get("available") or _main_net is None:
+    fund_txt = "资金流不可用 · " + ("按配置强制静默" if mctx.get("fundflow_veto") else "按配置放行")
+    fund_cls = "flat"
+else:
+    fund_txt = "主力净流入 %s%s 元 · %s · %s" % (
+        "+" if _main_net > 0 else "", fm(_main_net),
+        str(ff.get("scope") or "东方财富"),
+        "否决买点" if mctx.get("fundflow_veto") else "未见净流出")
+    fund_cls = "up" if _main_net > 0 else "down"
+if mctx.get("prev_avg"):
+    daily_txt = "昨均价 %.4f / 现价 %s · %s · 资金%s" % (
+        mctx["prev_avg"], ("%.4f" % price) if price else "—",
+        "已跌破" if mctx.get("below_prev_vwap") else "未跌破",
+        "偏空" if mctx.get("daily_fund_bearish") else "偏多")
+else:
+    daily_txt = "昨日均价不可得 · 方向过滤跳过"
+daily_cls = "down" if mctx.get("daily_down") else "up"
+gate_ok = not (mctx.get("fundflow_veto") or mctx.get("daily_block_long"))
+gate_txt = "✅ 买点 / 低吸放行" if gate_ok else "⛔ 买点 / 低吸强制静默"
+st.markdown('<div class="gate">'
+            '<div class="g-item"><span class="g-k">🛡️ 资金流否决器（东方财富）</span>'
+            '<span class="g-v %s">%s</span></div>'
+            '<div class="g-item"><span class="g-k">📉 日线方向过滤</span>'
+            '<span class="g-v %s">%s</span></div>'
+            '<div class="g-verdict %s">%s</div></div>'
+            % (fund_cls, esc(fund_txt), daily_cls, esc(daily_txt),
+               "ok" if gate_ok else "bad", esc(gate_txt)), unsafe_allow_html=True)
+
 st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
-st.markdown('<div class="chart-hint">上图：分时价格（白）/ VWAP 均价（黄）/ 分钟量（红涨绿跌）/ '
-            '今日买卖点旗标　·　下图：日K（红涨绿跌）+ MA5/10/20 + 量柱</div>', unsafe_allow_html=True)
-fi = build_intraday(minutes, state, today)
-if fi is not None:
-    st.plotly_chart(fi, config=PLOT_CONFIG, **_cht())
-else:
-    st.info("分时数据暂不可用（非交易时段或行情接口降级），其余功能不受影响。")
-fd = build_daily(bars)
-if fd is not None:
-    st.plotly_chart(fd, config=PLOT_CONFIG, **_cht())
-else:
-    st.info("日K 数据暂不可用，程序已降级运行，不会崩溃。")
+tab1, tab2 = st.tabs(["分时图", "日K图"])
+with tab1:
+    st.markdown('<div class="chart-hint">白线价格 / 黄线 VWAP 均价 / 分钟量（红涨绿跌）/ 今日买卖点旗标</div>',
+                unsafe_allow_html=True)
+    fi = build_intraday(minutes, state, today)
+    if fi is not None:
+        st.plotly_chart(fi, config=PLOT_CONFIG, **_cht())
+    else:
+        st.info("分时数据暂不可用（非交易时段或行情接口降级），其余功能不受影响。")
+with tab2:
+    st.markdown('<div class="chart-hint">日K（红涨绿跌）+ MA5 / MA10 / MA20 + 成交量</div>',
+                unsafe_allow_html=True)
+    fd = build_daily(bars)
+    if fd is not None:
+        st.plotly_chart(fd, config=PLOT_CONFIG, **_cht())
+    else:
+        st.info("日K 数据暂不可用，程序已降级运行，不会崩溃。")
 st.caption("📌 手机双指缩放 / 拖动查看细节，双击复位；红色 ▲ 买点·低吸，绿色 ▼ 卖点·高抛。")
 
-st.markdown('<div class="section">03 / 持仓与资金（保存即持久化）</div>', unsafe_allow_html=True)
+st.markdown('<div class="section">03 / 持仓与资金（保存即写云端）</div>', unsafe_allow_html=True)
 with st.form("position_form", border=False):
     a, b, c = st.columns(3)
     with a:
@@ -400,10 +553,12 @@ with st.form("position_form", border=False):
             payload = {"qty": int(nq), "cost": float(nc), "cash": float(nk), "updated_at": bot.iso_cn()}
             ok = store.set("position", payload)
             qty, cost, cash, pos = int(nq), float(nc), float(nk), payload
+            _db_health.clear()
             if ok:
-                st.success("已写入 Supabase，重启 / 重新部署后不会丢失。")
+                st.success("✅ 已写入 Supabase 云端，休眠 / 重新部署后不会丢失。")
             else:
-                st.warning("云端不可用，已降级写入 data/state.json；恢复后请重新保存一次。")
+                st.warning("⚠️ 云端写入失败（%s）：已降级写入 data/state.json，恢复后请重新保存一次。"
+                           % esc(store.last_error or "未配置 Supabase 或 RLS 拒绝写入"))
             st.rerun()
         except Exception as e:
             st.error("保存失败：" + esc(e))
@@ -430,7 +585,7 @@ with st.form("ledger_form", border=False):
         ledger.append({"side": side, "qty": int(eq), "price": float(ep),
                        "at": bot.iso_cn(), "settled": False})
         store.set("t_ledger", ledger)
-        st.success("已记录，净差价已更新。")
+        st.success("已记录（同步写入云端），净差价已更新。")
         st.rerun()
 if ledger:
     st.markdown("".join(
@@ -466,53 +621,19 @@ with b3:
     st.caption("⚠️ 提示：今日买入的份额需 T+1 冻结，请卖出原有底仓平T；"
                "仅限动用昨日以前的原有底仓，不得用新资金盲目加仓。")
 
-st.markdown('<div class="section">05 / 资讯与外围</div>', unsafe_allow_html=True)
-sox = (aux or {}).get("sox_change")
-st.markdown('<div class="stat" style="min-height:auto;margin-bottom:12px;">'
-            '<div class="label">隔夜费城半导体指数 SOX</div><div class="value %s">%s</div>'
-            '<div class="sub">新浪 / akshare（不可用时显示 —，不影响监控）</div></div>'
-            % (tone(sox), fp(sox) if sox is not None else "—"), unsafe_allow_html=True)
-news = (aux or {}).get("news") or []
-if news:
-    for n in news[:2]:
-        st.markdown('<div class="news"><span class="t">%s</span>%s</div>'
-                    % (esc(n.get("time", "")), esc(n.get("title", ""))), unsafe_allow_html=True)
-else:
-    st.caption("资讯接口暂不可用，请人工看盘。")
+# ─────────────────────────────────────────────────────────────────────────
+# 按要求隐藏的前端面板（后台仍在计算，界面不展示）：
+#   · 05 / 资讯与外围：aux = fetch_aux(...) 仍在 _market() 中取数，供微信文案使用
+#   · 06 / 规则状态与监控日志：ruled / rules.describe() / ev["notes"] 仍参与
+#     信号裁决、last_check 落库与 run_once 巡检，只是不再 st.markdown 输出
+# 原展示代码已整体移除，避免占用首屏空间；需要恢复时从版本历史取回即可。
+# ─────────────────────────────────────────────────────────────────────────
 
-st.markdown('<div class="section">06 / 规则状态与监控日志</div>', unsafe_allow_html=True)
-st.markdown('<div class="stat" style="min-height:auto;">'
-            '<div class="label">🛡️ 绝对防线：止盈止损（清仓）永远大于做T（滚动）</div>'
-            '<div class="value %s" style="font-size:20px;">%s</div>'
-            '<div class="sub">安全区间 %+.1f%% ~ %+.1f%%（开区间）之外一律静默；'
-            '当日已触发任一波段信号则全天禁用做T</div></div>'
-            % ("up" if ruled["safe_zone"] else "down",
-               "允许做T" if ruled["safe_zone"] else "禁止做T", sl, tp), unsafe_allow_html=True)
-for line in rules.describe(state, cfg, pnl_pct=pp):
-    st.markdown('<div class="logs">· %s</div>' % esc(line), unsafe_allow_html=True)
-last = state.get("last_check") or {}
-if isinstance(last, dict) and last.get("at"):
-    st.markdown('<div class="note"><b>上次巡检 %s</b> ｜ 现价 %s ｜ 阶段 %s ｜ 源 %s<br>%s</div>'
-                % (esc(last.get("at")), esc(last.get("price")), esc(last.get("phase")),
-                   esc(last.get("source")), "<br>".join(esc(x) for x in (last.get("notes") or [])[:6])),
-                unsafe_allow_html=True)
-notes = list(ev["notes"]) + list(ruled["notes"])
-if notes:
-    st.markdown('<div class="note">%s</div>' % "<br>".join("· " + esc(n) for n in notes[:10]),
-                unsafe_allow_html=True)
-logs = state.get("signal_log") or []
-if isinstance(logs, list) and logs:
-    st.markdown("".join('<div class="logs"><b>%s</b> · %s · 现价 %s</div>'
-                        % (esc(str(x.get("at", ""))[5:19]),
-                           esc(rules.SIGNAL_LABELS.get(x.get("type"), x.get("type"))),
-                           esc(x.get("price")))
-                        for x in reversed([i for i in logs if isinstance(i, dict)])[:6]),
-                unsafe_allow_html=True)
-else:
-    st.caption("暂无信号记录。触发止盈 / 止损 / 买点 / 做T后会显示在这里。")
 st.markdown('<div class="foot">波段窗口 %s-%s ｜ 做T首动作 %s-%s ｜ 闭环 %s-%s ｜ 冷却 %s 分钟 ｜ 巡检 %s 秒<br>'
-            '状态：Supabase REST（优先）/ data/state.json（降级）｜ 凭据：Streamlit Secrets 或环境变量<br>'
-            '程序信号仅为量化提示，非投资建议；差价按回归 VWAP / 首动作价估算，不构成成交保证。</div>'
+            '数据源：腾讯直连 → 东方财富 → akshare（主源失败自动切换并微信告警）<br>'
+            '方向闸门：主力资金净流出否决买点 · 日线向下时日内不做多<br>'
+            '持久化：Supabase REST（优先）/ data/state.json（降级）｜ 凭据：Streamlit Secrets 或环境变量<br>'
+            '页面每 3 秒自动重绘（行情缓存 60 秒）｜ 程序信号仅为量化提示，非投资建议。</div>'
             % (esc(cfg.get("band_signal_open")), esc(cfg.get("band_signal_close")),
                esc(cfg.get("t_first_start")), esc(cfg.get("t_first_end")),
                esc(cfg.get("t_close_start")), esc(cfg.get("t_close_end")),
