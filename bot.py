@@ -159,14 +159,18 @@ def load_config(path=None):
 
 # ══════════════════════════════════════════════════════════════════
 # 一、持久化：Supabase REST KV（优先） + 本地 JSON（降级）
-#     SQL（在 Supabase SQL Editor 里执行一次）：
+#     SQL（在 Supabase SQL Editor 里【整段全选】执行一次）：
 #     create table if not exists etf_state (
 #       key text primary key, payload jsonb,
 #       updated_at timestamptz default now()
 #     );
 #     alter table etf_state enable row level security;
+#     grant select, insert, update, delete on public.etf_state to anon;
+#     drop policy if exists "anon full access" on etf_state;
 #     create policy "anon full access" on etf_state for all to anon
 #       using (true) with check (true);
+#     缺 grant 会报 401/42501 + "Grant the required privileges ... TO anon"；
+#     缺 policy 会报「可连但写入被拒」。
 # ══════════════════════════════════════════════════════════════════
 class StateStore:
     """KV 存储。云端优先读取 / 写入；任何一步失败都自动降级本地且不抛异常。
