@@ -3,7 +3,8 @@
 
 优先级：P0 止盈止损清仓 > 做T；P0.5 资金流否决 + 日线方向过滤（v3 新增）；
 P0.4 宏观与新闻风控双刹车（v6）；P0.4-B 买点分级窗口（v7：空仓建仓 / 底仓做T）；
-P0.4-C 单边逼空屏蔽；P1 安全区间开区间；P2 当日任一波段信号全天禁做T；
+P0.4-C 单边逼空屏蔽；P0.4-D 最小买入金额 3000（v8）；P0.4-E 跳空自动战术（v8）；
+P1 安全区间开区间；P2 当日任一波段信号全天禁做T；
 P3 单日动作锁；P4 波段窗口 10:00-14:50；P5 做T首动作仅上午、闭环仅下午；
 P6 正T/反T每日各 1 次。状态由调用方以 dict 传入，本模块不读写文件、不联网。
 
@@ -45,7 +46,8 @@ TITLE_PREFIX = {"band": "🚨【波段信号】", "t": "🔁【做T信号】",
 T_PLUS_ONE = "⚠️ 提示：今日买入的份额需T+1冻结，请卖出原有底仓平T。"
 CAPITAL_ISOLATION = "🔒 仓位隔离：仅限动用昨日以前的原有底仓平T，不得使用新资金盲目加仓。"
 BAND_CAPITAL = "💵 波段买点：使用「可用资金」建仓/加仓，与做T底仓严格分开记账。"
-FUND_VETO_NOTE = "🛡️ 资金流否决器：主力净流出时，即使缩量、不破前低等技术条件全部满足，也强制静默买点/低吸。"
+FUND_VETO_NOTE = ("🛡️ 资金流否决器（v8）：只有「主力净流出额 > 1.5 亿元」且「现价跌破当日 VWAP」"
+                  "双条件同时成立才否决买点/低吸；小额流出或价格强硬站在 VWAP 上方一律放行。")
 DAILY_FILTER_NOTE = "📉 日线方向向下（跌破昨日均价 + 日线资金偏空）时，日内不做多。"
 STRUCTURE_NOTE = ("🧱 结构止损：支撑位取今日低/昨日低较高者，绝对止损线 = 支撑位 - 2 个最小变动价位；"
                   "以损定量反推仓位，破位 10 分钟未收回 / 次日 14:45 未达止盈 / 浮亏 -3% 触发清仓（T+1 可卖）。")
@@ -61,6 +63,21 @@ TAIL_ENTRY_MSG = ("【尾盘建仓】现价%.4f，满足尾盘企稳条件。"
                   "今日买入需T+1过夜，目标次日早盘冲高止盈，请确认是否买入。")
 T_BUY_CLOSE_MSG = ("【正T低吸】建议买入%s份。⏰ 注意：今日买入的份额T+1冻结，"
                    "若下午拉升，请务必卖出等量原有底仓完成平T。")
+# ── v8 常量 ──
+MIN_AMOUNT_NOTE = ("💵 最小买入金额（防手续费陷阱）：最终建议买入金额 < 3000 元 → "
+                   "强制静默，不推送任何买入信号（利润无法覆盖手续费或止损空间过大）。")
+MIN_AMOUNT_UI = "⚠️ 建议买入额低于3000元，利润无法覆盖手续费或止损空间过大，已放弃交易。"
+GAP_NOTE = ("🕘 跳空自动防守（纯后台，无 UI 警告）：高开 > +2% → 防追高（建仓推迟至 14:15 后、"
+            "需现价回落 VWAP 下方 + 缩量）；低开 < -2% → 防接飞刀（14:15 后需极度缩量企稳）；"
+            "两种模式全天禁止正T低吸。触发当天微信推送附带【跳空应对】说明。")
+REVERSAL_NOTE = ("🔄 短期极值反转豁免（防踏空 V 反转）：判定为下跌期禁止做多时，若当日振幅 > 5% "
+                 "且最新价自当日最低点反弹 > 3%，则临时解除封印，允许 14:15 后建仓，推送附【极值反转豁免】。")
+GAP_MSG = "【跳空应对】今日跳空%+.2f%%，已自动调整战术/推迟建仓窗口并提高阈值。"
+REVERSAL_TAG = "【极值反转豁免】"
+
+
+def gap_message(gap_pct):
+    return GAP_MSG % _as_float(gap_pct)
 
 
 def tail_entry_message(price):
@@ -205,7 +222,28 @@ def session_snapshot(session=None, market_context=None):
     else:
         above = bool(price > 0 and vwap > 0 and price >= vwap)
         proxy = True
-    return {"price": price, "vwap": vwap, "day_low": day_low,
+    # ── v8：振幅 / 自最低点反弹 / 5分钟量能比（供极值反转豁免与跳空战术使用） ──
+    day_high = (_as_float(snap.get("high")) or _as_float(snap.get("day_high"))
+                or (max(prices) if prices else 0.0))
+    pre_close = _as_float(snap.get("pre_close"), 0.0)
+    amp_base = pre_close if pre_close > 0 else (day_low if day_low > 0 else 0.0)
+    amplitude_pct = (day_high - day_low) / amp_base * 100 if amp_base > 0 and day_low > 0 else 0.0
+    bounce_pct = (price - day_low) / day_low * 100 if day_low > 0 and price > 0 else 0.0
+    vols = [_as_float(r.get("volume")) for r in rows]
+    # 腾讯分时给累计成交量时先差分，与 bot.normalize_volumes 同口径
+    if (len(vols) >= 3 and vols[-1] > vols[0] * 1.5
+            and all(vols[i] >= vols[i - 1] - 1e-6 for i in range(1, len(vols)))):
+        vols = [vols[0]] + [max(0.0, vols[i] - vols[i - 1]) for i in range(1, len(vols))]
+    vol_ratio = 0.0
+    if len(vols) >= 35:
+        a = sum(vols[:30]) / 30.0
+        if a > 0:
+            vol_ratio = (sum(vols[-5:]) / 5.0) / a
+    open_price = _as_float(snap.get("open"), 0.0)
+    return {"price": price, "vwap": vwap, "day_low": day_low, "day_high": day_high,
+            "pre_close": pre_close, "open": open_price,
+            "amplitude_pct": round(amplitude_pct, 3), "bounce_pct": round(bounce_pct, 3),
+            "vol_ratio": round(vol_ratio, 4),
             "index_pct": index_pct, "above_vwap_always": above,
             "vwap_proxy": proxy, "minute_rows": len(prices)}
 
@@ -240,6 +278,167 @@ def tail_confirm(sess, cfg, metrics=None):
         if k in m and isinstance(m[k], bool) and not m[k]:
             return False, "基础条件「%s」未满足，尾盘确认不通过" % k
     return True, "现价 %.4f 未跌破当日绝对最低点 %.4f，尾盘企稳确认通过" % (price, low)
+
+
+# ══════════════════════════════════════════════════════════════════
+# v8：四道安全裁决（纯计算，不联网、不读写状态）
+#     1) 资金流 1.5 亿 + 破 VWAP 双条件  2) 最小买入金额 3000
+#     3) 极值反转豁免（下跌期解除封印）  4) 跳空自动战术
+# ══════════════════════════════════════════════════════════════════
+def fundflow_veto_check(main_net, price, vwap, cfg):
+    """只有「净流出额 > 1.5 亿」且「现价跌破当日 VWAP」同时成立才否决。"""
+    thr = abs(_as_float(cfg.get("fundflow_veto_outflow", 150000000.0), 150000000.0))
+    need_below = int(_as_float(cfg.get("fundflow_require_below_vwap", 1), 1)) == 1
+    net = _as_float(main_net, 0.0)
+    p, w = _as_float(price, 0.0), _as_float(vwap, 0.0)
+    big = net < -thr
+    below = bool(p > 0 and w > 0 and p < w)
+    veto = bool(big and (below if need_below else True))
+    if veto:
+        reason = ("主力净流出 %s 元（> %s 元）且现价 %.4f 已跌破 VWAP %.4f → 双条件成立，"
+                  "资金流否决器否决买入"
+                  % (format(net, ",.0f"), format(thr, ",.0f"), p, w))
+    elif big:
+        reason = "大额流出但现价 %.4f 仍在 VWAP %.4f 上方（价格强硬）→ 放行" % (p, w)
+    else:
+        reason = "净流出额未超 %s 元阈值（或为净流入）→ 放行" % format(thr, ",.0f")
+    return {"veto": veto, "threshold": thr, "main_net": net,
+            "big_outflow": big, "below_vwap": below, "price": p, "vwap": w,
+            "require_below_vwap": need_below, "reason": reason}
+
+
+def min_amount_check(sig, cfg):
+    """最终建议买入金额 < 3000 元 → 静默；金额不可得时放行（避免误伤旧链路）。"""
+    thr = _as_float(cfg.get("min_buy_amount", 3000.0), 3000.0)
+    m = (sig or {}).get("metrics") if isinstance(sig, dict) else None
+    m = m if isinstance(m, dict) else {}
+    amt = None
+    for k in ("suggest_amount", "final_amount", "amount", "actual_amount"):
+        v = _as_float(m.get(k), 0.0)
+        if v > 0:
+            amt = v
+            break
+    if amt is None:
+        return {"blocked": False, "amount": None, "threshold": thr,
+                "reason": "建议金额不可得，跳过最小金额校验（兼容无仓位精算的调用）"}
+    return {"blocked": bool(amt < thr), "amount": amt, "threshold": thr,
+            "reason": ("最终建议买入金额 %s 元 < %s 元，利润无法覆盖手续费或止损空间过大，已放弃交易"
+                       % (format(amt, ",.2f"), format(thr, ",.0f")))
+            if amt < thr else "建议买入 %s 元 ≥ %s 元，最小金额校验通过"
+            % (format(amt, ",.2f"), format(thr, ",.0f"))}
+
+
+def extreme_reversal_exemption(sess, cfg, regime=None):
+    """下跌期短期极值反转豁免：当日振幅 > 5% 且自最低点反弹 > 3%。"""
+    s = sess if isinstance(sess, dict) else session_snapshot()
+    amp_thr = _as_float(cfg.get("reversal_amplitude_pct", 5.0), 5.0)
+    bnc_thr = _as_float(cfg.get("reversal_bounce_pct", 3.0), 3.0)
+    amp, bnc = _as_float(s.get("amplitude_pct")), _as_float(s.get("bounce_pct"))
+    a_ok, b_ok = amp > amp_thr, bnc > bnc_thr
+    reg = regime if isinstance(regime, dict) else {}
+    down = bool(reg.get("regime") == "downtrend" or reg.get("allow_buy") is False)
+    out = {"enabled": bool(a_ok and b_ok), "amplitude_pct": amp, "bounce_pct": bnc,
+           "amplitude_threshold": amp_thr, "bounce_threshold": bnc_thr,
+           "amplitude_ok": a_ok, "bounce_ok": b_ok, "downtrend": down,
+           "title_tag": "", "reason": "", "entry_after": str(cfg.get("empty_entry_open", "14:15"))}
+    if out["enabled"]:
+        out["title_tag"] = REVERSAL_TAG
+        out["reason"] = ("短期极值反转豁免成立：当日振幅 %+.2f%% > %.1f%% 且自最低点反弹 %+.2f%% > %.1f%%"
+                         " → 解除下跌期封印，仅允许 %s 后建仓"
+                         % (amp, amp_thr, bnc, bnc_thr, out["entry_after"]))
+    else:
+        out["reason"] = ("极值反转豁免未成立：振幅 %+.2f%%（需 >%.1f%%）/ 反弹 %+.2f%%（需 >%.1f%%）"
+                         % (amp, amp_thr, bnc, bnc_thr))
+    return out
+
+
+def gap_plan(snap, cfg, bars=None, now=None):
+    """9:25 集合竞价后由 bot 调用：今开 vs 昨收 → 当日自动战术（只算一次并落库）。"""
+    s = snap if isinstance(snap, dict) else {}
+    out = {"enabled": int(_as_float(cfg.get("gap_enabled", 1), 1)) == 1,
+           "mode": "none", "label": "常规", "gap_pct": None, "open": None,
+           "pre_close": None, "triggered": False, "message": "", "reason": "",
+           "date": today_key(now), "scan_clock": str(cfg.get("gap_scan_clock", "09:25")),
+           "up_threshold": _as_float(cfg.get("gap_up_pct", 2.0), 2.0),
+           "down_threshold": _as_float(cfg.get("gap_down_pct", -2.0), -2.0),
+           "block_t_buy": False, "block_entry_morning": False,
+           "require_below_vwap": False, "require_vol_shrink": False,
+           "extreme_vol_ratio": _as_float(cfg.get("gap_anti_knife_vol_ratio", 0.35), 0.35)}
+    if not out["enabled"]:
+        out["reason"] = "跳空战术已按配置关闭"
+        return out
+    o, pre = _as_float(s.get("open")), _as_float(s.get("pre_close"))
+    for b in reversed([x for x in (bars or []) if isinstance(x, dict)]):
+        d = str(b.get("date") or "")[:10]
+        if d == out["date"] and o <= 0:
+            o = _as_float(b.get("open"))
+        elif d < out["date"] and pre <= 0:
+            pre = _as_float(b.get("close"))
+    out["open"], out["pre_close"] = o, pre
+    if o <= 0 or pre <= 0:
+        out["reason"] = "今开 / 昨收不可得，跳空战术不启用（不额外否决）"
+        return out
+    gap = (o / pre - 1) * 100
+    out["gap_pct"] = round(gap, 3)
+    if gap > out["up_threshold"]:
+        out.update({"mode": "anti_chase", "label": "防追高", "triggered": True,
+                    "block_t_buy": True, "block_entry_morning": True,
+                    "require_below_vwap": True, "require_vol_shrink": True,
+                    "reason": "跳空高开 %+.2f%% > +%.1f%% → 防追高：早盘屏蔽建仓，推迟至 14:15 后且需现价回落 VWAP 下方 + 缩量；全天禁止正T低吸"
+                              % (gap, out["up_threshold"])})
+    elif gap < out["down_threshold"]:
+        out.update({"mode": "anti_knife", "label": "防接飞刀", "triggered": True,
+                    "block_t_buy": True, "block_entry_morning": True,
+                    "require_vol_shrink": True,
+                    "reason": "跳空低开 %+.2f%% < %.1f%% → 防接飞刀：早盘屏蔽建仓，14:15 后需极度缩量企稳；全天禁止正T低吸（极值反转豁免可解除缩量门槛）"
+                              % (gap, out["down_threshold"])})
+    else:
+        out["reason"] = "跳空 %+.2f%% 未超阈值（+%.1f%% / %.1f%%），按常规战术执行" % (
+            gap, out["up_threshold"], out["down_threshold"])
+    if out["triggered"]:
+        out["message"] = gap_message(gap)
+    return out
+
+
+def gap_gate(gap, cfg, sess=None, now=None, reversal=None, metrics=None):
+    """把当日跳空战术翻译成规则层可直接使用的布尔值。"""
+    g = gap if isinstance(gap, dict) else gap_plan({}, cfg)
+    s = sess if isinstance(sess, dict) else session_snapshot()
+    rev = reversal if isinstance(reversal, dict) else {}
+    m = minutes_of(now)
+    entry_open = _hhmm(cfg.get("empty_entry_open", "14:15"))
+    morning_end = _hhmm(cfg.get("t_first_end", "11:30"))
+    trig = bool(g.get("triggered")) and str(g.get("mode")) != "none"
+    mode = str(g.get("mode") or "none")
+    price, vwap = _as_float(s.get("price")), _as_float(s.get("vwap"))
+    below = bool(price > 0 and vwap > 0 and price < vwap)
+    strict = (_as_float(g.get("extreme_vol_ratio"), 0.35)
+              if mode == "anti_knife" else _as_float(cfg.get("volume_shrink_ratio", 0.5), 0.5))
+    vr = _as_float(s.get("vol_ratio"), 0.0)
+    met = metrics if isinstance(metrics, dict) else {}
+    if vr > 0:
+        shrink = vr <= strict
+        shrink_src = "5分钟量能比 %.3f ≤ %.2f" % (vr, strict)
+    elif isinstance(met.get("5分钟缩量至50%以下"), bool):
+        shrink = bool(met["5分钟缩量至50%以下"])
+        shrink_src = "买点基础缩量布尔（量能比不可得）"
+    else:
+        shrink = False
+        shrink_src = "量能数据不可得，保守判定未缩量"
+    exempt = bool(rev.get("enabled")) and mode == "anti_knife"
+    return {"enabled": trig, "mode": mode, "label": str(g.get("label") or "常规"),
+            "gap_pct": g.get("gap_pct"), "message": str(g.get("message") or ""),
+            "reason": str(g.get("reason") or ""),
+            "block_t_buy": bool(trig and g.get("block_t_buy")),
+            "block_entry_morning": bool(trig and g.get("block_entry_morning") and m < entry_open),
+            "morning_block_all": bool(trig and g.get("block_entry_morning") and m <= morning_end),
+            "entry_open": entry_open, "now_minutes": m,
+            "require_below_vwap": bool(trig and g.get("require_below_vwap")),
+            "below_vwap_ok": below,
+            "require_vol_shrink": bool(trig and g.get("require_vol_shrink") and not exempt),
+            "vol_shrink_ok": shrink, "vol_shrink_src": shrink_src,
+            "vol_ratio": vr, "strict_ratio": strict,
+            "reversal_exempt": exempt}
 
 
 def next_trading_day(date_str, max_span=12):
@@ -443,13 +642,20 @@ def safety_gate(pnl_pct, cfg):
     return True, "安全区间内（%+.2f%% < %+.2f%% < %+.2f%%）" % (sl, p, tp)
 
 
-def direction_gate(market_context, cfg, phase_ctx=None):
+def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
     """把 bot 取数层的结果翻译成规则层可直接使用的闸门布尔值（不联网）。"""
     mc = market_context if isinstance(market_context, dict) else {}
+    se = session if isinstance(session, dict) else {}
     ph = phase_ctx if isinstance(phase_ctx, dict) else {}
     reg = mc.get("regime") if isinstance(mc.get("regime"), dict) else {}
     ex = reg.get("exhaustion") if isinstance(reg.get("exhaustion"), dict) else {}
     mr = mc.get("macro_risk") if isinstance(mc.get("macro_risk"), dict) else {}
+    sess = session_snapshot(se, mc)
+    rev = extreme_reversal_exemption(sess, cfg, reg)
+    gap = mc.get("gap") if isinstance(mc.get("gap"), dict) else se.get("gap")
+    gg = gap_gate(gap, cfg, sess, now=now, reversal=rev)
+    regime_block = bool(reg.get("allow_buy") is False and not ex.get("enabled")
+                        and not rev["enabled"])
     return {
         "enabled": bool(mc),
         "fundflow_veto": bool(mc.get("fundflow_veto")),
@@ -459,8 +665,14 @@ def direction_gate(market_context, cfg, phase_ctx=None):
         "block_close": bool(mc.get("block_close")),
         "regime": reg.get("regime", "shock"),
         "regime_label": reg.get("label", "震荡期"),
-        "regime_block_long": bool(reg.get("allow_buy") is False and not ex.get("enabled")),
+        "regime_block_long": regime_block,
         "exhaustion": bool(ex.get("enabled")),
+        "extreme_reversal": bool(rev["enabled"]),
+        "reversal_reason": rev["reason"], "reversal_tag": rev["title_tag"],
+        "gap": gg, "gap_raw": gap if isinstance(gap, dict) else {},
+        "min_buy_amount": _as_float(cfg.get("min_buy_amount", 3000.0), 3000.0),
+        "fundflow_below_vwap": bool(mc.get("fundflow_below_vwap")),
+        "fundflow_veto_reason": str(mc.get("fundflow_veto_reason") or ""),
         "take_profit_pct": reg.get("take_profit_pct"),
         "macro_brake": bool(mr.get("brake")),
         "macro_news_brake": bool(mr.get("news_brake")),
@@ -480,7 +692,8 @@ def _veto_reason(g):
     if g.get("regime_block_long"):
         parts.append("下跌期禁止做多（MA20 连续向下，衰竭豁免未成立）")
     if g["fundflow_veto"]:
-        parts.append("主力资金净流出（资金流否决器）")
+        parts.append(g.get("fundflow_veto_reason") or
+                     "主力资金大额净流出且现价跌破 VWAP（资金流否决器）")
     if g["daily_block_long"]:
         parts.append("日线方向向下：现价跌破昨日均价且日线资金偏空")
     return " + ".join(parts) if parts else "方向闸门"
@@ -494,7 +707,7 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     ph = decide_phase(state, cfg, now)
     t_context = {k: ph[k] for k in ("phase", "first_action", "first_price",
                                     "first_qty", "close_action", "close_deviation_pct")}
-    g = direction_gate(market_context, cfg, ph)
+    g = direction_gate(market_context, cfg, ph, session=session, now=now)
     band = [dict(s) for s in (band_signals or []) if isinstance(s, dict)]
     out_t = []
     # ── v7 买点分级上下文 ──
@@ -502,11 +715,16 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     sess = session_snapshot(session, market_context)
     sq = squeeze_check(sess, cfg)
     win_ok, win_why = entry_window(mode, cfg, now)
+    gap, gap_raw, min_hits = g["gap"], g.get("gap_raw") or {}, []
     notes.append("买点分级：%s → %s" % (
         "空仓建仓（底仓=0，只做隔夜）" if mode == "empty" else "底仓做T（底仓>0，日内闭环）",
         win_why))
     if sq["blocked"]:
         notes.append("防踏空屏蔽生效：" + sq["reason"])
+    if gap["enabled"]:
+        notes.append("跳空自动战术（%s）：%s" % (gap["label"], gap["reason"]))
+    if g["extreme_reversal"]:
+        notes.append("极值反转豁免：" + g["reversal_reason"])
 
     # ── P0.5 方向闸门摘要（后台计算，界面可选择性展示） ──
     if g["enabled"]:
@@ -553,7 +771,38 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
             notes.append("P0.4-C 单边逼空：空仓建仓全天静默 — " + sq["reason"])
             vetoes.append({"type": "buy_point", "by": "squeeze_block", "reason": sq["reason"]})
             continue
+        # ── v8 P0.4-D 最小买入金额（防手续费陷阱） ──
+        chk = min_amount_check(s, cfg)
+        if chk["blocked"]:
+            notes.append("P0.4-D 最小买入金额限制：" + chk["reason"])
+            vetoes.append({"type": "buy_point", "by": "min_buy_amount", "reason": chk["reason"]})
+            min_hits.append({"type": "buy_point", "amount": chk["amount"],
+                             "threshold": chk["threshold"], "reason": chk["reason"]})
+            continue
+        # ── v8 P0.4-E 跳空自动战术（全自动后台应对，无 UI 警告） ──
+        gg = gap_gate(gap_raw, cfg, sess, now=now,
+                      reversal={"enabled": g["extreme_reversal"]}, metrics=s.get("metrics"))
+        if gg["block_entry_morning"] or gg["morning_block_all"]:
+            why = "跳空防守：早盘强制屏蔽所有建仓信号，建仓推迟至 %s 后" % _clock(gg["entry_open"])
+            notes.append("P0.4-E " + why)
+            vetoes.append({"type": "buy_point", "by": "gap_morning", "reason": why})
+            continue
+        if gg["require_below_vwap"] and not gg["below_vwap_ok"]:
+            why = "防追高：现价 %.4f 未回落到 VWAP %.4f 下方，尾盘建仓静默" % (sess["price"], sess["vwap"])
+            notes.append("P0.4-E " + why)
+            vetoes.append({"type": "buy_point", "by": "gap_below_vwap", "reason": why})
+            continue
+        if gg["require_vol_shrink"] and not gg["vol_shrink_ok"]:
+            why = ("防接飞刀：14:15 后未满足极度缩量企稳（%s，阈值 %.2f），建仓静默"
+                   % (gg["vol_shrink_src"], gg["strict_ratio"]))
+            notes.append("P0.4-E " + why)
+            vetoes.append({"type": "buy_point", "by": "gap_vol_shrink", "reason": why})
+            continue
+        if gg["reversal_exempt"]:
+            notes.append("P0.4-E 极值反转豁免已解除防接飞刀的极度缩量门槛（14:15 时间铁律不变）")
         notes.append("P0.4-B 尾盘建仓放行：" + tail_why + "；" + win_why)
+        s["gap_note"] = gap["message"]
+        s["reversal_tag"] = REVERSAL_TAG if g["extreme_reversal"] else ""
         kept.append(s)
     band = kept
 
@@ -607,6 +856,20 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
         t = str(s.get("type"))
         if t not in T_SIGNALS:
             continue
+        if t == "t_buy":
+            chk2 = min_amount_check(s, cfg)
+            if chk2["blocked"]:
+                notes.append("P0.4-D 最小买入金额限制：正T低吸被静默 — " + chk2["reason"])
+                vetoes.append({"type": "t_buy", "by": "min_buy_amount", "reason": chk2["reason"]})
+                min_hits.append({"type": "t_buy", "amount": chk2["amount"],
+                                 "threshold": chk2["threshold"], "reason": chk2["reason"]})
+                continue
+            if gap["block_t_buy"]:
+                why = "跳空防守：今日%s（跳空 %s），全天强制禁止正T低吸（含下午闭环接回）" % (
+                    gap["label"], ("%+.2f%%" % gap["gap_pct"]) if gap["gap_pct"] is not None else "—")
+                notes.append("P0.4-E " + why)
+                vetoes.append({"type": "t_buy", "by": "gap_block_t_buy", "reason": why})
+                continue
         is_close_pair = (ph["phase"] == "close" and t == ph["close_action"])
         close_exempt = is_close_pair and not g["block_close"] and not g["macro_brake"]
         # ── v7 P0.4-B：新发起的正T低吸仅 10:00-11:30；下午闭环配对接回豁免 ──
@@ -655,6 +918,7 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
         elif ph["phase"] == "first" and s.get("t_phase") not in (None, "first"):
             continue
         item = dict(s)
+        item["gap_note"] = gap["message"]
         item["t_phase"], item["t_context"] = ph["phase"], t_context
         out_t.append(item)
     if not out_t and t_signals and allowed:
@@ -674,7 +938,20 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                            "macro_crash_brake": g["macro_crash_brake"],
                            "entry_mode": mode, "entry_window_ok": win_ok,
                            "entry_window_reason": win_why, "tail_day_low": sess["day_low"],
-                           "squeeze_block": sq["blocked"], "index_pct": sq["index_pct"]}}
+                           "squeeze_block": sq["blocked"], "index_pct": sq["index_pct"],
+                           "min_buy_amount": g["min_buy_amount"],
+                           "min_amount_block": bool(min_hits),
+                           "min_amount_hits": min_hits,
+                           "min_amount_reason": min_hits[0]["reason"] if min_hits else "",
+                           "gap_mode": gap["mode"], "gap_pct": gap["gap_pct"],
+                           "gap_label": gap["label"], "gap_message": gap["message"],
+                           "gap_block_t_buy": gap["block_t_buy"],
+                           "extreme_reversal": g["extreme_reversal"],
+                           "reversal_reason": g["reversal_reason"],
+                           "amplitude_pct": sess["amplitude_pct"],
+                           "bounce_pct": sess["bounce_pct"],
+                           "fundflow_below_vwap": g["fundflow_below_vwap"],
+                           "fundflow_veto_reason": g["fundflow_veto_reason"]}}
 
 
 def record_signal(state, sig_type, *, now=None, extra=None):
@@ -729,8 +1006,15 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
                  "空仓建仓（底仓=0，只做隔夜）" if position_mode(state) == "empty"
                  else "底仓做T（底仓>0，日内闭环）",
                  entry_window(position_mode(state), cfg, now)[1]),
+             "💵 最小买入金额：%s 元（最终建议金额低于此值静默）" % _as_float(cfg.get("min_buy_amount", 3000.0), 3000.0),
+             "🔄 极值反转豁免：振幅 >%.1f%% 且自最低点反弹 >%.1f%% → %s（仅 %s 后建仓）" % (
+                 _as_float(cfg.get("reversal_amplitude_pct", 5.0), 5.0),
+                 _as_float(cfg.get("reversal_bounce_pct", 3.0), 3.0),
+                 "已解除下跌期封印" if g["extreme_reversal"] else "未成立",
+                 cfg.get("empty_entry_open", "14:15")),
              FUND_VETO_NOTE, DAILY_FILTER_NOTE,
              REGIME_NOTE, STRUCTURE_NOTE, MACRO_NOTE, WINDOW_NOTE, SQUEEZE_NOTE,
+             MIN_AMOUNT_NOTE, GAP_NOTE, REVERSAL_NOTE,
              "波段窗口 %s-%s；做T首动作 %s-%s；闭环 %s-%s" % (
                  cfg.get("band_signal_open", "10:00"), cfg.get("band_signal_close", "14:50"),
                  cfg.get("t_first_start", "10:00"), cfg.get("t_first_end", "11:30"),

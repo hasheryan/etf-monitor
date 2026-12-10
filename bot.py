@@ -47,7 +47,7 @@ DEFAULTS = {
     "supabase_url": "", "supabase_key": "", "supabase_table": "etf_state",
     # ── v3 新增：资金流否决器 / 日线方向过滤 / 数据源降级告警 ──
     "fundflow_veto_enabled": 1,          # 1=启用资金流否决器
-    "fundflow_veto_threshold": 0.0,      # 元；主力净流入 < -阈值 视为净流出（0=任何净流出都否决）
+    "fundflow_veto_threshold": 0.0,      # 旧版阈值（v8 起弃用，保留仅为兼容旧 config.json）
     "fundflow_on_unavailable": "pass",   # 资金流接口拿不到时：pass=放行并标注 / veto=强制静默
     "fundflow_big_order_amount": 200000.0,  # 逐笔明细兜底：单笔成交额 ≥ 此值视为主力大单（元）
     "daily_filter_enabled": 1,
@@ -62,7 +62,7 @@ DEFAULTS = {
     "break_confirm_minutes": 10,         # 跌破绝对止损线后需持续 N 分钟未收回
     "time_stop_clock": "14:45",          # 买入次日此钟点未达止盈且未破位 → 时间止损
     "absolute_stop_pct": -3.0,           # 防跳空绝对底线：浮亏达到此值强制清仓
-    "max_loss_per_trade": 100.0,         # 允许单笔最大亏损金额（元）
+    "max_loss_per_trade": 200.0,         # 固定风险敞口：允许单笔最大亏损金额（元）
     "max_buy_amount": 5000.0,            # 单笔最大买入限制（元）
     # ── v5 新增：市场场景自适应 + 下跌期衰竭豁免 ──
     "regime_enabled": 1,
@@ -91,6 +91,17 @@ DEFAULTS = {
     "tail_require_above_low": 1,        # 1=尾盘需严格站上当日绝对最低点（非正在创新低）
     "squeeze_enabled": 1,               # 1=启用单边逼空屏蔽
     "squeeze_index_pct": 3.0,           # 指数涨幅 > +3% 且价格一直在 VWAP 上方 → 屏蔽空仓建仓
+    # ── v8 新增：手续费陷阱 / 跳空全自动防守 / 极值反转豁免 / 资金流机械盲区 ──
+    "min_buy_amount": 3000.0,           # 最终建议买入金额 < 此值 → 强制静默（利润无法覆盖手续费）
+    "gap_enabled": 1,                   # 1=启用跳空自动战术应对（纯后台，无 UI 警告）
+    "gap_scan_clock": "09:25",          # 集合竞价后首个有效开盘价确定当日战术
+    "gap_up_pct": 2.0,                  # 跳空高开 > +2% → 防追高模式
+    "gap_down_pct": -2.0,               # 跳空低开 < -2% → 防接飞刀模式
+    "gap_anti_knife_vol_ratio": 0.35,   # 防接飞刀：5 分钟量能需 < 均量 × 此值（极度缩量企稳）
+    "reversal_amplitude_pct": 5.0,      # 极值反转豁免：当日振幅 > 5%
+    "reversal_bounce_pct": 3.0,         # 极值反转豁免：最新价自当日最低点反弹 > 3%
+    "fundflow_veto_outflow": 150000000.0,  # 主力净流出额 > 1.5 亿元才可能否决
+    "fundflow_require_below_vwap": 1,   # 且现价必须跌破当日 VWAP 才否决
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -440,7 +451,8 @@ def _q_tencent(code, cfg):
     pre = _f(f, 4) or p
     pct = _f(f, 32) or ((p / pre - 1) * 100 if pre else 0)
     return {"price": p, "pre_close": pre, "pct": pct, "high": _f(f, 33) or p,
-            "low": _f(f, 34) or p, "volume": _f(f, 36) * 100, "amount": _f(f, 37) * 10000,
+            "low": _f(f, 34) or p, "open": _f(f, 5) or p,
+            "volume": _f(f, 36) * 100, "amount": _f(f, 37) * 10000,
             "name": f[1] if len(f) > 1 else cfg.get("symbol_name"), "source": "tencent"}
 
 
@@ -460,6 +472,7 @@ def _q_eastmoney(code, cfg):
     return {"price": p, "pre_close": pre, "pct": (p / pre - 1) * 100 if pre else 0,
             "high": safe_float(d.get("f44")) / scale or p,
             "low": safe_float(d.get("f45")) / scale or p,
+            "open": safe_float(d.get("f46")) / scale or p,
             "volume": safe_float(d.get("f47")) * 100, "amount": safe_float(d.get("f48")),
             "name": d.get("f58") or cfg.get("symbol_name"), "source": "eastmoney"}
 
@@ -488,6 +501,7 @@ def _q_ak(code, cfg):
     pre = _col(r, "昨收", "昨日收盘") or p
     return {"price": p, "pre_close": pre, "pct": _col(r, "涨跌幅") or (p / pre - 1) * 100,
             "high": _col(r, "最高", "最高价") or p, "low": _col(r, "最低", "最低价") or p,
+            "open": _col(r, "开盘价", "今开") or p,
             "volume": _col(r, "成交量"), "amount": _col(r, "成交额"),
             "name": cfg.get("symbol_name"), "source": "akshare"}
 
@@ -835,34 +849,39 @@ def _bar_avg(b):
     return sum(vals) / len(vals) if vals else None
 
 
-def build_market_context(cfg, snap=None, bars=None, fundflow=None):
+def build_market_context(cfg, snap=None, bars=None, fundflow=None, vwap=None):
     """组装方向闸门上下文，供 signal_rules.apply_rules 做最终否决。
 
-    fundflow_veto   : 主力净流出（或接口不可用且策略=veto）→ 屏蔽买点/低吸
+    v8 资金流否决器（防错杀逼空）：只有「主力净流出额 > fundflow_veto_outflow
+    （默认 1.5 亿元）」且「现价跌破当日 VWAP」双条件成立才屏蔽买点/低吸。
+    小额流出、或大额流出但价格仍强硬站在 VWAP 上方，一律放行。
     daily_block_long: 现价跌破昨日均价 且 日线资金偏空 → 日线向下，日内不做多
     """
     ff = fundflow if isinstance(fundflow, dict) else fetch_fundflow(cfg)
     price = safe_float((snap or {}).get("price"))
+    w = (safe_float(vwap) or _vwap_from_snapshot(snap)
+         or safe_float((snap or {}).get("vwap")))
     notes = []
-    # ── 资金流否决器 ──
-    veto = False
+    # ── v8 资金流否决器（1.5 亿 + 破 VWAP 双条件） ──
+    veto, veto_reason, below_vwap = False, "", False
+    thr = abs(safe_float(cfg.get("fundflow_veto_outflow"), 150000000.0))
     if int(cfg.get("fundflow_veto_enabled", 1)) != 1:
         notes.append("资金流否决器：已按配置关闭")
     elif not ff.get("available"):
         policy = str(cfg.get("fundflow_on_unavailable") or "pass").lower()
         veto = (policy == "veto")
+        veto_reason = "资金流接口不可用，按配置 %s" % ("强制静默" if veto else "放行")
         notes.append("资金流不可用（%s）→ %s" %
                      (str(ff.get("reason") or "接口无数据")[:60],
                       "买点/低吸强制静默" if veto else "按配置放行并标注"))
     else:
-        thr = abs(float(cfg.get("fundflow_veto_threshold", 0.0)))
-        net = safe_float(ff.get("main_net"))
-        veto = net < -thr
-        thr_txt = "任何净流出" if thr <= 0 else "流出超 %s 元" % fmt_money(thr, 0)
-        notes.append("主力净流入 %s 元（口径 %s / %s；否决线 %s）→ %s" %
-                     (fmt_money(net, 0), str(ff.get("source") or "eastmoney"),
-                      str(ff.get("scope") or "今日累计"), thr_txt,
-                      "净流出，否决买点/低吸" if veto else "未见净流出，买点放行"))
+        fc = rules.fundflow_veto_check(ff.get("main_net"), price, w, cfg)
+        veto, veto_reason, below_vwap = fc["veto"], fc["reason"], fc["below_vwap"]
+        notes.append("主力净流入 %s 元（口径 %s / %s；否决线 流出 > %s 元 且 破 VWAP %.4f）→ %s" %
+                     (fmt_money(safe_float(ff.get("main_net")), 0),
+                      str(ff.get("source") or "eastmoney"),
+                      str(ff.get("scope") or "今日累计"), fmt_money(thr, 0), w,
+                      "双条件成立，否决买点/低吸" if veto else "买点放行（%s）" % fc["reason"]))
     # ── 日线方向 ──
     bars = bars if isinstance(bars, list) else []
     today_str = rules.today_key()
@@ -896,6 +915,9 @@ def build_market_context(cfg, snap=None, bars=None, fundflow=None):
         notes.append("日线：昨日均价不可得，方向过滤跳过（不额外否决）")
     return {
         "fundflow": ff, "fundflow_veto": veto,
+        "fundflow_veto_reason": veto_reason,
+        "fundflow_veto_threshold": thr,
+        "fundflow_below_vwap": below_vwap, "vwap": w,
         "prev_bar_date": str((prev_bar or {}).get("date") or ""),
         "prev_avg": round(prev_avg, 4) if prev_avg else None,
         "below_prev_vwap": below, "daily_fund_bearish": fund_bear,
@@ -904,6 +926,30 @@ def build_market_context(cfg, snap=None, bars=None, fundflow=None):
         "block_close": int(cfg.get("daily_filter_block_close", 0)) == 1,
         "notes": notes, "updated_at": iso_cn(),
     }
+
+
+GAP_KEY_PREFIX = "gap:"
+
+
+def build_gap_plan(cfg, snap, bars=None, store=None, now=None):
+    """9:25 集合竞价后确定当日跳空战术；当天只算一次并落库。
+
+    全自动后台应对：不弹 UI 警告、不需要人工确认，仅把战术传给规则层，
+    并在当天所有微信推送末尾附带【跳空应对】说明。
+    """
+    now = now or now_cn()
+    key = GAP_KEY_PREFIX + rules.today_key(now)
+    cached = store.get(key) if store is not None else None
+    if isinstance(cached, dict) and cached.get("date") == rules.today_key(now):
+        return cached
+    g = rules.gap_plan(snap, cfg, bars=bars, now=now)
+    g["decided_at"] = iso_cn(now)
+    if store is not None:
+        try:
+            store.set(key, g)
+        except Exception as e:
+            LOG.warning("跳空战术落库失败（本轮仍生效）：%s", e)
+    return g
 
 
 def render_degrade(info):
@@ -1632,11 +1678,12 @@ def plan_position(cfg, price, abs_stop, pos, regime=None):
     策略限额 = 可用资金 × 基础仓位比例（按信号分级）
     最终建议买入金额 = min(理论金额, 策略限额, 可用资金)，< 100 元静默不推送。
     界面不设「单笔买入限额」与「允许亏损额」输入框，风险参数统一读取
-    config.json 的 max_loss_per_trade（默认 100 元，可用 Secrets/环境变量覆盖）。
+    config.json 的 max_loss_per_trade（v8 固定 200 元风险敞口，可用 Secrets/环境变量覆盖）。
+    最小买入金额 3000 元的最终裁决在 signal_rules.apply_rules（P0.4-D）。
     """
     pol = position_policy(regime)
     pos = pos if isinstance(pos, dict) else {}
-    max_loss = safe_float(cfg.get("max_loss_per_trade"), 100.0)
+    max_loss = safe_float(cfg.get("max_loss_per_trade"), 200.0)
     cash = safe_float(pos.get("cash"), 0.0)
     out = {"valid": False, "reason": "", "price": round(price, 4), "abs_stop": abs_stop,
            "max_loss": max_loss, "cash": cash,
@@ -1873,6 +1920,9 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
     prefix = rules.TITLE_PREFIX[kind]
     label = rules.SIGNAL_LABELS.get(sig_type, sig_type)
     tag = str(metrics.get("title_tag") or "")
+    rev_tag = str(metrics.get("reversal_tag") or "")
+    if rev_tag and rev_tag not in tag:
+        tag += rev_tag
     title = "%s%s%s（%s）" % (prefix, tag, label, iso_cn())
     price, pct = safe_float(snap.get("price")), safe_float(snap.get("pct"))
     w = safe_float(metrics.get("vwap")) or safe_float(snap.get("vwap")) or price
@@ -1887,6 +1937,12 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
          "💰 **持仓**：可用底仓 %s 份，成本 %.4f，可用资金 %s 元，当前浮动盈亏：%s 元（%s）。"
          % (format(q, ","), cost, fmt_money(cash), fmt_money(pnl), fmt_pct(pp) if pp is not None else "—"), "",
          "📰 **辅助**：费半涨跌 %s。[%s]" % (fmt_pct(sox) if sox is not None else "—", nt)]
+    # ── v8：跳空自动战术（纯后台）+ 极值反转豁免，微信文案附带说明 ──
+    if str(metrics.get("gap_note") or ""):
+        L += ["", "🕘 " + str(metrics["gap_note"])]
+    if rev_tag:
+        L += ["", "🔄 " + rev_tag + " " +
+              str(metrics.get("reversal_reason") or "短期极值反转豁免成立，下跌期封印已临时解除，仅允许 14:15 后建仓。")]
     if kind == "band":
         if sig_type == "buy_point" and q <= 0:
             L += ["", "🚨 " + rules.tail_entry_message(price)]
@@ -2076,12 +2132,16 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         bars = fetch_daily(cfg)
         aux = fetch_aux(cfg)
         ff = fetch_fundflow(cfg)
-        mctx = build_market_context(cfg, snap, bars, ff)
+        mctx = build_market_context(cfg, snap, bars, ff, vwap=minutes.get("vwap"))
+        gap = build_gap_plan(cfg, snap, bars=bars, store=store, now=now)
         reg = (rules.detect_regime(bars, cfg, now) if cfg.get("regime_enabled", 1) else
                {"regime": "shock", "label": "震荡期", "allow_buy": True,
                 "take_profit_pct": float(cfg.get("take_profit_pct", 3) or 3),
                 "exhaustion": {"enabled": False}, "reason": "场景自适应未启用，按震荡期执行"})
-        mctx = dict(mctx, regime=reg)
+        mctx = dict(mctx, regime=reg, gap=gap)
+        res["gap"] = {"mode": gap.get("mode"), "gap_pct": gap.get("gap_pct"),
+                      "label": gap.get("label"), "triggered": gap.get("triggered"),
+                      "message": gap.get("message"), "reason": gap.get("reason")}
         # ── v6：宏观与新闻风控（akshare 新闻 + 大模型情绪 + 双刹车） ──
         sent = fetch_sentiment(cfg, store, now)
         macro = build_macro_risk(cfg, snap, sent, now)
@@ -2106,6 +2166,12 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
             else:
                 res["messages"].append("宏观风控刹车：提醒今日已推送（%s）" % why)
         res["direction"] = {"fundflow_veto": mctx.get("fundflow_veto"),
+                            "fundflow_below_vwap": mctx.get("fundflow_below_vwap"),
+                            "fundflow_veto_outflow": mctx.get("fundflow_veto_threshold"),
+                            "fundflow_veto_reason": mctx.get("fundflow_veto_reason"),
+                            "vwap": mctx.get("vwap"),
+                            "gap_mode": gap.get("mode"), "gap_pct": gap.get("gap_pct"),
+                            "min_buy_amount": cfg.get("min_buy_amount", 3000.0),
                             "daily_block_long": mctx.get("daily_block_long"),
                             "main_net": (mctx.get("fundflow") or {}).get("main_net"),
                             "prev_avg": mctx.get("prev_avg"),
@@ -2134,6 +2200,13 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
             snotes.append("结构模型已接管止损：旧百分比止损静默，避免重复/冲突")
         band_sigs += struct_sigs
         sp = build_structure_plan(snap, bars, cfg, pos, now, regime=reg)
+        # ── v8：把「最终建议买入金额」注入买点，供规则层做 3000 元最小金额裁决 ──
+        for _s in band_sigs:
+            if str(_s.get("type")) == "buy_point":
+                _m = _s.get("metrics")
+                _s["metrics"] = dict(_m) if isinstance(_m, dict) else {}
+                _s["metrics"].setdefault("suggest_amount", sp["plan"].get("suggest_amount"))
+                _s["metrics"].setdefault("final_amount", sp["plan"].get("final_amount"))
         res["structure"] = {"support": sp["support"], "plan": sp["plan"],
                             "state": struct, "regime": reg}
         # 计时状态（破位起算时间）每轮落库；closed 只在信号推送成功后落库
@@ -2146,7 +2219,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
             store.set(STRUCTURE_KEY, tick_state)
         r = rules.apply_rules(band_sigs, ev["t_signals"], state, cfg,
                               pnl_pct=ev["pnl"].get("pnl_pct"), now=now, market_context=mctx,
-                              session={"snap": snap, "minutes": minutes, "position": pos})
+                              session={"snap": snap, "minutes": minutes,
+                                       "position": pos, "gap": gap})
         res["notes"] = ev["notes"] + snotes + r["notes"]
         res["phase"], res["safe_zone"], res["vetoes"] = r["phase"], r["safe_zone"], r.get("vetoes", [])
         res["messages"].append("规则判定：" + (r["phase_reason"] or ""))
@@ -2159,6 +2233,13 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                 continue
             met = (ev["buy_metrics"] or s.get("metrics") or {}) if t == "buy_point" else (s.get("metrics") or {})
             met = dict(met)
+            # ── v8：跳空战术 / 极值反转豁免的推送文案标记 ──
+            _gn = str(s.get("gap_note") or gap.get("message") or "")
+            if _gn:
+                met["gap_note"] = _gn
+            if s.get("reversal_tag"):
+                met["reversal_tag"] = s["reversal_tag"]
+                met["reversal_reason"] = str(r["market_context"].get("reversal_reason") or "")
             if t in ("take_profit", "time_stop"):
                 met.setdefault("take_profit_pct", reg.get("take_profit_pct"))
             if t == "buy_point":

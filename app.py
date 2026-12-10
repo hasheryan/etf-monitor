@@ -432,16 +432,27 @@ sl = float(cfg.get("stop_loss_pct", -2))
 tp_price, sl_price = (cost * (1 + tp / 100) if cost else None), (cost * (1 + sl / 100) if cost else None)
 to_tp = (tp_price / price - 1) * 100 if tp_price and price else None
 to_sl = (sl_price / price - 1) * 100 if sl_price and price else None
-mctx = bot.build_market_context(cfg, snap, bars, ff)     # 方向闸门（后台计算）
-mctx = dict(mctx, regime=reg)
+mctx = bot.build_market_context(cfg, snap, bars, ff, vwap=vwap)   # 方向闸门（后台计算）
+# v8 跳空战术：只读当天后台落库的战术结果，纯后台应对，不弹任何 UI 警告
+gap = state.get(bot.GAP_KEY_PREFIX + today) or {}
+gap = gap if isinstance(gap, dict) else {}
+mctx = dict(mctx, regime=reg, gap=gap)
 sent_u, daily_u = _macro_info()                          # 情绪扫描 + 盘前日报（缓存）
 macro = bot.build_macro_risk(cfg, snap, sent_u)
 mctx = dict(mctx, macro_risk=macro)
 ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg,
                   rules.decide_phase(state, cfg), market_context=mctx)
+# v8：把「最终建议买入金额」注入买点，供规则层做 3000 元最小金额裁决与界面提示
+for _s in ev["signals"]:
+    if isinstance(_s, dict) and str(_s.get("type")) == "buy_point":
+        _m = _s.get("metrics")
+        _s["metrics"] = dict(_m) if isinstance(_m, dict) else {}
+        _s["metrics"].setdefault("suggest_amount", sp["plan"].get("suggest_amount"))
+        _s["metrics"].setdefault("final_amount", sp["plan"].get("final_amount"))
 ruled = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg,
                           pnl_pct=pp, market_context=mctx,
-                          session={"snap": snap, "minutes": minutes, "position": pos})  # 后台计算，前端不展示
+                          session={"snap": snap, "minutes": minutes,
+                                   "position": pos, "gap": gap})  # 后台计算，前端不展示
 
 st.markdown('<div class="brand"><h1>ETF 智能监控台</h1><span class="sub">%s · %s · @YHX Design</span></div>'
             % (esc(cfg.get("symbol")), esc(cfg.get("symbol_name"))), unsafe_allow_html=True)
@@ -569,10 +580,12 @@ if not ff.get("available") or _main_net is None:
     fund_txt = "资金流不可用 · " + ("按配置强制静默" if mctx.get("fundflow_veto") else "按配置放行")
     fund_cls = "flat"
 else:
-    fund_txt = "主力净流入 %s%s 元 · %s · %s" % (
+    _thr = bot.safe_float(cfg.get("fundflow_veto_outflow"), 150000000.0)
+    fund_txt = "主力净流入 %s%s 元 · %s · 否决线 流出>%s 且破VWAP(%.4f) · %s" % (
         "+" if _main_net > 0 else "", fm(_main_net),
-        str(ff.get("scope") or "东方财富"),
-        "否决买点" if mctx.get("fundflow_veto") else "未见净流出")
+        str(ff.get("scope") or "东方财富"), fm(_thr), vwap,
+        "⛔ 双条件成立，否决买点" if mctx.get("fundflow_veto") else
+        ("价格强硬站上 VWAP，放行" if _main_net < -_thr else "未达否决线，放行"))
     fund_cls = "up" if _main_net > 0 else "down"
 if mctx.get("prev_avg"):
     daily_txt = "昨均价 %.4f / 现价 %s · %s · 资金%s" % (
@@ -593,6 +606,10 @@ st.markdown('<div class="gate">'
             '<div class="g-verdict %s">%s</div></div>'
             % (fund_cls, esc(fund_txt), daily_cls, esc(daily_txt),
                "ok" if gate_ok else "bad", esc(gate_txt)), unsafe_allow_html=True)
+
+# ── v8：最小买入金额（防手续费陷阱）静默提示，仅在因金额过小放弃交易时显示 ──
+if ruled["market_context"].get("min_amount_block"):
+    st.warning(rules.MIN_AMOUNT_UI)
 
 # ── 宏观与新闻风控状态条（v6：akshare 新闻 + 大模型情绪 + 双刹车 + 盘前日报） ──
 _ms = sent_u if isinstance(sent_u, dict) else {}
@@ -691,12 +708,13 @@ st.markdown('<div class="gate">'
             '<div class="g-item"><span class="g-k">📊 建议仓位策略（按场景与信号动态分配）</span>'
             '<span class="g-v">当前建议：%s (%.0f%%) · %s · %s</span></div>'
             '<div class="g-item"><span class="g-k">💵 策略限额 / 最终建议金额</span>'
-            '<span class="g-v">策略限额 %s 元 · 建议买入 %s 元 · 破位最大亏损约 %s 元</span></div>'
+            '<span class="g-v">固定风险敞口 %s 元 · 策略限额 %s 元 · 建议买入 %s 元 · 破位最大亏损约 %s 元 · 最小买入 %s 元</span></div>'
             '<div class="g-verdict %s">%s</div></div>'
             % (esc(_pol.get("label") or "半仓"), bot.safe_float(_pol.get("ratio"), 0.5) * 100,
                esc(_pol.get("regime") or "震荡期"), esc(_pol.get("signal") or "缩量买点"),
+               fm(cfg.get("max_loss_per_trade", 200.0)),
                fm(_pv.get("strategy_cap")), fm(_pv.get("suggest_amount")),
-               fm(_pv.get("actual_max_loss")),
+               fm(_pv.get("actual_max_loss")), fm(cfg.get("min_buy_amount", 3000.0)),
                "bad" if _pv.get("silent") else "ok",
                esc("静默不推送" if _pv.get("silent") else
                    {"全仓": "全仓出击", "轻仓": "轻仓试错"}.get(_pol.get("label"), "半仓防御"))),
