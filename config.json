@@ -27,8 +27,8 @@
   "recent_minutes": 5,
   "cooldown_minutes": 30,
   "check_interval_seconds": 300,
-  "supabase_url": "",
-  "supabase_key": "",
+  "supabase_url": "https://pavrosqvuhcawklkfyfa.supabase.co",
+  "supabase_key": "sb_publishable_O33LV55gBPfstwGDG8zHCw_6vKTJn8D",
   "supabase_table": "etf_state",
   "news_keywords": "半导体,芯片,费半,SOX,光刻,晶圆,存储",
   "sox_symbol": "int_sox"
