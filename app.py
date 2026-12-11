@@ -398,7 +398,8 @@ def _market(symbol):
     aux = safe(bot.fetch_aux, c) or {"sox_change": None, "news": [], "stale": True}
     ff = safe(bot.fetch_fundflow, c) or {"available": False, "main_net": None,
                                         "main_net_daily": None, "reason": "资金流接口异常"}
-    return snap, minutes, bars, aux, ff
+    ov = safe(bot.fetch_overseas, c) or {}
+    return snap, minutes, bars, aux, ff, ov
 
 
 cfg = bot.load_config()
@@ -410,7 +411,7 @@ pos = state.get("position") or {}
 pos = pos if isinstance(pos, dict) else {}
 qty, cost, cash = int(bot.safe_float(pos.get("qty"))), bot.safe_float(pos.get("cost")), bot.safe_float(pos.get("cash"))
 eng = _engine()
-snap, minutes, bars, aux, ff = _market(str(cfg.get("symbol")))
+snap, minutes, bars, aux, ff, ov = _market(str(cfg.get("symbol")))
 if not snap:
     cached = state.get("last_snapshot") or {}
     if isinstance(cached, dict) and cached.get("price"):
@@ -432,13 +433,15 @@ sl = float(cfg.get("stop_loss_pct", -2))
 tp_price, sl_price = (cost * (1 + tp / 100) if cost else None), (cost * (1 + sl / 100) if cost else None)
 to_tp = (tp_price / price - 1) * 100 if tp_price and price else None
 to_sl = (sl_price / price - 1) * 100 if sl_price and price else None
+ovvol = bot.overseas_volume_shrink(cfg, snap, bars, minutes)
 mctx = bot.build_market_context(cfg, snap, bars, ff, vwap=vwap)   # 方向闸门（后台计算）
+mctx = dict(mctx, overseas_vol=ovvol)
 # v8 跳空战术：只读当天后台落库的战术结果，纯后台应对，不弹任何 UI 警告
 gap = state.get(bot.GAP_KEY_PREFIX + today) or {}
 gap = gap if isinstance(gap, dict) else {}
 mctx = dict(mctx, regime=reg, gap=gap)
 sent_u, daily_u = _macro_info()                          # 情绪扫描 + 盘前日报（缓存）
-macro = bot.build_macro_risk(cfg, snap, sent_u)
+macro = bot.build_macro_risk(cfg, snap, sent_u, overseas=ov)
 mctx = dict(mctx, macro_risk=macro)
 ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg,
                   rules.decide_phase(state, cfg), market_context=mctx)
@@ -619,9 +622,23 @@ if ruled["market_context"].get("stop_check_block"):
 if ruled["market_context"].get("chase_guard_block"):
     st.warning(rules.CHASE_GUARD_UI)
 
-# ── 宏观与新闻风控状态条（v6：akshare 新闻 + 大模型情绪 + 双刹车 + 盘前日报） ──
+# ── 宏观 + 外围分级联动风控状态条（v10：三行实时外围水温） ──
 _ms = sent_u if isinstance(sent_u, dict) else {}
 _md = daily_u if isinstance(daily_u, dict) else {}
+_op = rules.overseas_pct_text
+_on = ov.get("night") if isinstance(ov, dict) and isinstance(ov.get("night"), dict) else {}
+_ol = ov.get("live") if isinstance(ov, dict) and isinstance(ov.get("live"), dict) else {}
+_hl = state.get(bot.OVERSEAS_HIGH_KEY) or {}
+_hlocked = bool(isinstance(_hl, dict) and _hl.get("date") == today and _hl.get("triggered"))
+_tier = rules.overseas_tier(ov if isinstance(ov, dict) else {}, cfg, locked=_hlocked)
+_r1 = "🌍 隔夜底色：SOX 收盘 %s" % _op(_on.get("sox_pct"))
+_r2 = "🇺🇸 盘中实时：纳指期指 %s | 英伟达 %s" % (
+    _op(_ol.get("nq_pct")), _op(_ol.get("nvda_pct")))
+_r3 = "🇯🇵 亚洲联动：日经 %s | 韩国KOSPI %s" % (
+    _op(_ol.get("nikkei_pct")), _op(_ol.get("kospi_pct")))
+_lvl_cls = "down" if _tier["high"] else ("flat" if _tier["degrade"] else "up")
+_lvl_txt = (("⛔ " if _tier["high"] else "⚠️ " if _tier["degrade"] else "✅ ") +
+            _tier["label"] + "：" + _tier["reason"])
 _mv = macro.get("score")
 if isinstance(_mv, (int, float)):
     _sent_txt = "AI 情绪 %+.2f（%s）· %d 条新闻%s · 扫描 %s" % (
@@ -636,22 +653,33 @@ _daily_txt = "盘前日报 %s · 阈值 情绪 %+.2f / 当日跌幅 %+.1f%%" % (
     esc(str(_md.get("at") or "未生成")[:16]),
     bot.safe_float(cfg.get("sentiment_block_threshold"), -0.8),
     bot.safe_float(cfg.get("market_crash_pct"), -5.0))
-if macro.get("brake"):
+if _tier["high"]:
+    _brake_cls, _gate_cls = "down", "bad"
+    _brake_txt = "⛔ 外围高危：今日全部买入信号已暂停"
+    _verdict = "⛔ 外围高危 · 今日买入信号已暂停"
+elif macro.get("brake"):
     _brake_cls, _gate_cls = "down", "bad"
     _brake_txt = "⛔ 刹车中：" + esc(macro.get("reason") or "重大利空/市场异常")
     _verdict = "⛔ 今日静默全部买入"
+elif _tier["degrade"]:
+    _brake_cls, _gate_cls = "flat", "ok"
+    _brake_txt = "✅ 双刹车未触发"
+    _verdict = "⚠️ 外围降级 · 建仓需极度地量 + 站上VWAP + 主力净流入"
 else:
     _brake_cls, _gate_cls = "up", "ok"
     _brake_txt = "✅ 双刹车未触发"
     _verdict = "✅ 买入信号按场景执行"
-st.markdown('<div class="gate">'
-            '<div class="g-item"><span class="g-k">📰 宏观与新闻风控（akshare + 大模型情绪）</span>'
-            '<span class="g-v %s">%s</span></div>'
-            '<div class="g-item"><span class="g-k">📅 盘前宏观情绪日报 / 刹车阈值</span>'
-            '<span class="g-v %s">%s ｜ %s</span></div>'
-            '<div class="g-verdict %s">%s</div></div>'
-            % (_sent_cls, _sent_txt, _brake_cls, esc(_brake_txt), _daily_txt,
-               _gate_cls, esc(_verdict)), unsafe_allow_html=True)
+_rows = [(_r1, "flat", "实时"), (_r2, "flat", "实时"), (_r3, "flat", "实时"),
+         (_lvl_txt, _lvl_cls, ""),
+         ("📰 宏观与新闻风控（akshare + 大模型情绪）", _sent_cls, _sent_txt),
+         ("📅 盘前宏观情绪日报 / 刹车阈值", _brake_cls,
+          esc(_brake_txt) + " ｜ " + _daily_txt)]
+_html = '<div class="gate">'
+for _k, _c, _v in _rows:
+    _html += ('<div class="g-item"><span class="g-k">%s</span>'
+              '<span class="g-v %s">%s</span></div>') % (esc(_k), _c, _v)
+_html += '<div class="g-verdict %s">%s</div></div>' % (_gate_cls, esc(_verdict))
+st.markdown(_html, unsafe_allow_html=True)
 
 # ── 结构止损 + 以损定量状态条 ──
 _s, _p = sp["support"], sp["plan"]

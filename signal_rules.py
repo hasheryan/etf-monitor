@@ -89,6 +89,198 @@ CHASE_GUARD_NOTE = ("🛑 防动态追跌（v9.1）：今日最低点盘中实�
                     "建仓瞬间把支撑基准/止损线冻结写入持仓记录，后续结构止损只比冻结防线，绝不随实时今低变化。")
 CHASE_GUARD_UI = "⚠️ 防范单边下跌，现价距今日低点过近，已静默信号（禁止接飞刀）。"
 
+# ── v10 外围联动风控（全天候动态，取代死板隔夜判定） ──
+OVERSEAS_HIGH_MSG = ("⚠️ 外围出现极端暴跌（当前纳指期指%s），触发高危风控，"
+                     "今日买入信号已暂停。")
+OVERSEAS_DEGRADE_TAG = "【外围承压·逆势独立】"
+OVERSEAS_NOTE = (
+    "🌍 外围分级联动风控（v10 全天候动态）：9:00 抓隔夜 SOX 收盘作早盘底色（不触发硬规则）；"
+    "10:00-14:50 按盘中实时数据分三级——"
+    "【高危】纳指期指 < -2.5% / 费半期指·英伟达 < -5.0% / 日韩核心半导体 < -3.0% → 当天静默全部买入信号；"
+    "【降级】跌幅落在较低区间 → 不封杀，但建仓须同时满足极度地量（量能 < 20 日均量 40%）+ "
+    "价格严格运行在 VWAP 上方 + 主力资金净流入，放行后推送附【外围承压·逆势独立】；"
+    "【忽略】未达降级标准 → 完全不影响国内买点。任一指标不可用时跳过该项判定，绝不误杀。")
+
+
+def overseas_pct_text(v):
+    """统一的外围涨跌幅展示：None → —，其余带符号两位小数。"""
+    try:
+        if v is None or v == "":
+            return "—"
+        return "%+.2f%%" % float(v)
+    except Exception:
+        return "—"
+
+
+def _cmp_pct(v, thr):
+    """整数化百分比比较（v < thr），专治 -3.00 / -3.0000001 这类边界误放行。"""
+    try:
+        return int(round(float(v) * 100)) < int(round(float(thr) * 100))
+    except Exception:
+        return False
+
+
+def _in_band(v, hi, lo):
+    """跌幅落在 [hi, lo] 区间（hi 更负，如 -2.5% ~ -1.5%），整数化避免边界误判。"""
+    try:
+        x = int(round(float(v) * 100))
+        return int(round(float(hi) * 100)) <= x <= int(round(float(lo) * 100))
+    except Exception:
+        return False
+
+
+def overseas_tier(ov, cfg, now=None, locked=False):
+    """分级联动风控（纯计算、不联网）：high / degrade / ignore / off。
+
+    高危（当天静默全部买入）：纳指期指 < -2.5%；费半期指/英伟达 < -5.0%；
+        日韩核心半导体指数 < -3.0%。
+    降级（不封杀，建仓条件变苛刻）：上述指标分别落在 -2.5~-1.5%、
+        -5.0~-3.0%、-3.0~-2.0% 区间。
+    忽略：未达降级标准，完全不影响国内买点判定。
+    任一指标不可用即跳过该项；窗口外（<10:00 或 >14:50）不执行。
+    """
+    now = now or now_cn()
+    o = ov if isinstance(ov, dict) else {}
+    live = o.get("live") if isinstance(o.get("live"), dict) else {}
+    enabled = int(_as_float(cfg.get("overseas_enabled", 1), 1)) == 1
+    a = _hhmm(cfg.get("overseas_morning_end", "10:00"))
+    b = _hhmm(cfg.get("overseas_intraday_end", "14:50"))
+    m = minutes_of(now)
+    in_window = a <= m <= b
+    high_nq = _as_float(cfg.get("overseas_high_nq_pct", -2.5), -2.5)
+    high_us = _as_float(cfg.get("overseas_high_us_pct", -5.0), -5.0)
+    high_asia = _as_float(cfg.get("overseas_high_asia_pct", -3.0), -3.0)
+    low_nq = _as_float(cfg.get("overseas_degrade_nq_pct", -1.5), -1.5)
+    low_us = _as_float(cfg.get("overseas_degrade_us_pct", -3.0), -3.0)
+    low_asia = _as_float(cfg.get("overseas_degrade_asia_pct", -2.0), -2.0)
+    high_hits, deg_hits = [], []
+    # 美股夜盘：纳指期指
+    nq = live.get("nq_pct")
+    if nq is not None:
+        if _cmp_pct(nq, high_nq):
+            high_hits.append("纳指期指 %s（高危线 %s）" %
+                             (overseas_pct_text(nq), overseas_pct_text(high_nq)))
+        elif _in_band(nq, high_nq, low_nq):
+            deg_hits.append("纳指期指 %s（降级区间 %s ~ %s）" %
+                            (overseas_pct_text(nq), overseas_pct_text(high_nq),
+                             overseas_pct_text(low_nq)))
+    # 美股夜盘：费半期指 / 英伟达
+    for key, label in (("sox_fut_pct", "费半期指"), ("nvda_pct", "英伟达")):
+        v = live.get(key)
+        if v is None:
+            continue
+        if _cmp_pct(v, high_us):
+            high_hits.append("%s %s（高危线 %s）" %
+                             (label, overseas_pct_text(v), overseas_pct_text(high_us)))
+        elif _in_band(v, high_us, low_us):
+            deg_hits.append("%s %s（降级区间 %s ~ %s）" %
+                            (label, overseas_pct_text(v), overseas_pct_text(high_us),
+                             overseas_pct_text(low_us)))
+    # 亚洲联动：日经 / KOSPI / 日韩核心半导体股
+    for key, label in (("nikkei_pct", "日经225"), ("kospi_pct", "韩国KOSPI"),
+                       ("hynix_pct", "SK海力士"), ("tokyo_electron_pct", "东京电子")):
+        v = live.get(key)
+        if v is None:
+            continue
+        if _cmp_pct(v, high_asia):
+            high_hits.append("%s %s（高危线 %s）" %
+                             (label, overseas_pct_text(v), overseas_pct_text(high_asia)))
+        elif _in_band(v, high_asia, low_asia):
+            deg_hits.append("%s %s（降级区间 %s ~ %s）" %
+                            (label, overseas_pct_text(v), overseas_pct_text(high_asia),
+                             overseas_pct_text(low_asia)))
+    has_live = any(live.get(k) is not None for k in
+                   ("nikkei_pct", "kospi_pct", "nq_pct", "sox_fut_pct", "nvda_pct",
+                    "hynix_pct", "tokyo_electron_pct"))
+    if locked or (enabled and in_window and has_live and high_hits):
+        level = "high"
+    elif not enabled or not in_window or not has_live:
+        level = "off"
+    elif deg_hits:
+        level = "degrade"
+    else:
+        level = "ignore"
+    label = {"high": "高危·强制静默", "degrade": "降级·苛刻放行",
+             "ignore": "忽略·正常噪音", "off": "窗口外/无数据/未启用"}[level]
+    reasons = high_hits + deg_hits
+    reason = "；".join(reasons)
+    if not reason:
+        reason = ("今日高危已锁定" if locked else
+                 "外围实时数据不可用或不在分级窗口，跳过分级判定（不影响国内买点）"
+                 if level == "off" else "外围跌幅未达降级标准，国内买点不受影响")
+    return {"enabled": enabled, "in_window": in_window, "level": level, "label": label,
+            "high": level == "high", "degrade": level == "degrade",
+            "ignore": level == "ignore", "locked": bool(locked),
+            "high_hits": high_hits, "degrade_hits": deg_hits,
+            "reasons": reasons, "reason": reason,
+            "nq_pct": nq, "window": "%s-%s" % (_clock(a), _clock(b))}
+
+
+def overseas_gate(mr, cfg, now=None, mctx=None, sess=None):
+    """把外围分级结果翻译成规则层买入闸门（纯计算）。
+
+    高危 → 静默全部买入；降级 → 不封杀，但须同时满足「极度地量 + 严格站上 VWAP
+    + 主力净流入」三条件；忽略 → 完全不干预国内买点判定。
+    """
+    now = now or now_cn()
+    mr = mr if isinstance(mr, dict) else {}
+    mc = mctx if isinstance(mctx, dict) else {}
+    s = sess if isinstance(sess, dict) else {}
+    o = mr.get("overseas") if isinstance(mr.get("overseas"), dict) else {}
+    tier = overseas_tier(o, cfg, now=now, locked=bool(o.get("high_locked")))
+    night = o.get("night") if isinstance(o.get("night"), dict) else {}
+    live = o.get("live") if isinstance(o.get("live"), dict) else {}
+    vol = mc.get("overseas_vol") if isinstance(mc.get("overseas_vol"), dict) else {}
+    ff = mc.get("fundflow") if isinstance(mc.get("fundflow"), dict) else {}
+    need_vol = int(_as_float(cfg.get("overseas_degrade_require_vol", 1), 1)) == 1
+    need_vwap = int(_as_float(cfg.get("overseas_degrade_require_above_vwap", 1), 1)) == 1
+    need_inflow = int(_as_float(cfg.get("overseas_degrade_require_fund_inflow", 1), 1)) == 1
+    v_ok = bool(vol.get("shrink_40")) if need_vol else True
+    price, vwap = _as_float(s.get("price")), _as_float(s.get("vwap"))
+    w_ok = (bool(s.get("above_vwap_always")) and price > 0 and vwap > 0 and price > vwap) \
+        if need_vwap else True
+    main_net = ff.get("main_net")
+    f_ok = (isinstance(main_net, (int, float)) and float(main_net) > 0) if need_inflow else True
+    checks = {
+        "vol_40": {"ok": v_ok, "text": "极度地量（量能 < 20 日均量 40%）"},
+        "above_vwap": {"ok": w_ok, "text": "价格严格运行在 VWAP 上方"},
+        "fund_inflow": {"ok": f_ok, "text": "主力资金净流入"},
+    }
+    degrade_ok = all(c["ok"] for c in checks.values())
+    missing = [c["text"] for c in checks.values() if not c["ok"]]
+    if tier["high"]:
+        reason = "【外围高危·强制静默】" + tier["reason"] + " → 当天全部买入信号暂停"
+    elif tier["degrade"]:
+        reason = ("【外围降级】" + tier["reason"] +
+                  (" → 逆势独立三条件已全部满足，允许建仓并附标签" if degrade_ok else
+                   " → 未满足苛刻条件（" + "、".join(missing) + "），建仓静默（不封杀）"))
+    elif tier["ignore"]:
+        reason = "【外围忽略】" + tier["reason"]
+    else:
+        reason = "外围分级风控未执行（窗口外或未启用），不影响国内买点"
+    notes = [
+        "隔夜 SOX %s ｜ 纳指期指 %s ｜ 费半期指 %s ｜ 英伟达 %s ｜ 日经 %s ｜ KOSPI %s"
+        % (overseas_pct_text(night.get("sox_pct")),
+           overseas_pct_text(live.get("nq_pct")),
+           overseas_pct_text(live.get("sox_fut_pct")),
+           overseas_pct_text(live.get("nvda_pct")),
+           overseas_pct_text(live.get("nikkei_pct")),
+           overseas_pct_text(live.get("kospi_pct"))),
+        "分级：" + tier["label"] + " — " + reason,
+    ]
+    if tier["degrade"] and not degrade_ok:
+        notes.append("苛刻条件未满足：" + "、".join(missing))
+    return {"enabled": bool(tier["enabled"] and tier["in_window"] and tier["level"] != "off"),
+            "tier": tier, "level": tier["level"], "label": tier["label"],
+            "high": tier["high"], "degrade": tier["degrade"], "ignore": tier["ignore"],
+            "locked": tier["locked"], "reasons": tier["reasons"],
+            "nq_pct": tier["nq_pct"], "sox_pct": night.get("sox_pct"),
+            "block_all_buy": bool(tier["high"]),
+            "degrade_require": bool(tier["degrade"]),
+            "degrade_checks": checks, "degrade_ok": degrade_ok,
+            "degrade_missing": missing, "reason": reason, "notes": notes,
+            "tag": OVERSEAS_DEGRADE_TAG if (tier["degrade"] and degrade_ok) else ""}
+
 
 def gap_message(gap_pct):
     return GAP_MSG % _as_float(gap_pct)
@@ -727,6 +919,7 @@ def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
     ex = reg.get("exhaustion") if isinstance(reg.get("exhaustion"), dict) else {}
     mr = mc.get("macro_risk") if isinstance(mc.get("macro_risk"), dict) else {}
     sess = session_snapshot(se, mc)
+    ov_gate = overseas_gate(mr, cfg, now=now, mctx=mc, sess=sess)
     rev = extreme_reversal_exemption(sess, cfg, reg)
     gap = mc.get("gap") if isinstance(mc.get("gap"), dict) else se.get("gap")
     gg = gap_gate(gap, cfg, sess, now=now, reversal=rev)
@@ -754,15 +947,29 @@ def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
         "macro_news_brake": bool(mr.get("news_brake")),
         "macro_crash_brake": bool(mr.get("crash_brake")),
         "macro_reason": str(mr.get("reason") or ""),
+        # ── v10 外围分级联动风控 ──
+        "overseas": mr.get("overseas") if isinstance(mr.get("overseas"), dict) else {},
+        "overseas_gate": ov_gate,
+        "overseas_level": ov_gate["level"],
+        "overseas_label": ov_gate["label"],
+        "overseas_high": ov_gate["high"],
+        "overseas_degrade": ov_gate["degrade"],
+        "overseas_block_buy": ov_gate["block_all_buy"],
+        "overseas_degrade_ok": ov_gate["degrade_ok"],
+        "overseas_tag": ov_gate["tag"],
+        "overseas_reason": ov_gate["reason"],
         "close_action": ph.get("close_action"),
         "phase": ph.get("phase"),
         "notes": [str(x) for x in (mc.get("notes") or [])] +
-                 [str(x) for x in (mr.get("notes") or [])],
+                 [str(x) for x in (mr.get("notes") or [])] +
+                 [str(x) for x in ov_gate["notes"]],
     }
 
 
 def _veto_reason(g):
     parts = []
+    if g.get("overseas_block_buy"):
+        parts.append("外围联动风控（" + (g.get("overseas_reason") or "跨市场急跌") + "）")
     if g.get("macro_brake"):
         parts.append("宏观与新闻风控刹车（" + (g.get("macro_reason") or "重大利空/市场异常") + "）")
     if g.get("regime_block_long"):
@@ -784,6 +991,7 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     t_context = {k: ph[k] for k in ("phase", "first_action", "first_price",
                                     "first_qty", "close_action", "close_deviation_pct")}
     g = direction_gate(market_context, cfg, ph, session=session, now=now)
+    ov = g["overseas_gate"]
     band = [dict(s) for s in (band_signals or []) if isinstance(s, dict)]
     out_t = []
     # ── v7 买点分级上下文 ──
@@ -807,6 +1015,10 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     if g["enabled"]:
         for n in g["notes"][:2]:
             notes.append("方向闸门：" + n)
+    # ── v10 外围联动风控（最高优先级，独立于国内情绪） ──
+    if ov["enabled"]:
+        for n in ov["notes"][:3]:
+            notes.append("外围联动风控：" + n)
 
     # ── P0.5-A 宏观刹车 / 资金流否决器 / 日线向下 / 下跌期禁多：屏蔽「缩量买点」 ──
     if g["fundflow_veto"] or g["daily_block_long"] or g["regime_block_long"] or g["macro_brake"]:
@@ -829,6 +1041,18 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     for s in band:
         if str(s.get("type")) != "buy_point":
             kept.append(s)
+            continue
+        # ── v10 P0.3 外围分级联动风控（高危全静默 / 降级苛刻放行 / 忽略不干预） ──
+        if ov["enabled"] and ov["block_all_buy"]:
+            why = "P0.3 外围高危（强制静默）：缩量买点已暂停 — " + ov["reason"]
+            notes.append(why)
+            vetoes.append({"type": "buy_point", "by": "overseas_high", "reason": ov["reason"]})
+            continue
+        if ov["enabled"] and ov["degrade_require"] and not ov["degrade_ok"]:
+            why = ("P0.3 外围降级（逆势独立条件未满足）：" +
+                   "、".join(ov["degrade_missing"]) + " → 建仓静默，不封杀")
+            notes.append(why)
+            vetoes.append({"type": "buy_point", "by": "overseas_degrade", "reason": why})
             continue
         if mode != "empty":
             notes.append("P0.4-B 买点分级：当前底仓 > 0，波段建仓买点不适用（归底仓做T窗口裁决）")
@@ -894,6 +1118,7 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
         notes.append("P0.4-B 尾盘建仓放行：" + tail_why + "；" + win_why)
         s["gap_note"] = gap["message"]
         s["reversal_tag"] = REVERSAL_TAG if g["extreme_reversal"] else ""
+        s["overseas_tag"] = ov["tag"] if ov["enabled"] else ""
         kept.append(s)
     band = kept
 
@@ -951,6 +1176,18 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
             # ── v9.1 P0.4-G：scope=all 时新发起的正T低吸同样受防追跌约束 ──
             # 下午「闭环配对接回」是上午高抛后的配对必需动作，不算接飞刀建仓，豁免。
             is_pair_now = (ph["phase"] == "close" and t == ph["close_action"])
+            # ── v10 P0.3 外围分级：高危全静默（含闭环接回）；降级仅约束新发起低吸 ──
+            if ov["enabled"] and ov["block_all_buy"]:
+                why = "P0.3 外围高危（强制静默）：正T低吸已暂停 — " + ov["reason"]
+                notes.append(why)
+                vetoes.append({"type": "t_buy", "by": "overseas_high", "reason": ov["reason"]})
+                continue
+            if ov["enabled"] and ov["degrade_require"] and not ov["degrade_ok"] and not is_pair_now:
+                why = ("P0.3 外围降级：正T低吸未满足逆势独立三条件（" +
+                       "、".join(ov["degrade_missing"]) + "），静默")
+                notes.append(why)
+                vetoes.append({"type": "t_buy", "by": "overseas_degrade", "reason": why})
+                continue
             if cg["blocked"] and cg["scope"] == "all" and not is_pair_now:
                 notes.append("P0.4-G 防动态追跌：正T低吸已静默（" + cg["reason"] + "）")
                 vetoes.append({"type": "t_buy", "by": "chase_guard", "reason": cg["reason"]})
@@ -1060,6 +1297,16 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                            "reversal_reason": g["reversal_reason"],
                            "amplitude_pct": sess["amplitude_pct"],
                            "bounce_pct": sess["bounce_pct"],
+                           "overseas_level": ov["level"] if ov["enabled"] else "off",
+                           "overseas_label": ov["label"] if ov["enabled"] else "窗口外/未启用",
+                           "overseas_high": bool(ov["enabled"] and ov["high"]),
+                           "overseas_degrade": bool(ov["enabled"] and ov["degrade"]),
+                           "overseas_block_buy": bool(ov["enabled"] and ov["block_all_buy"]),
+                           "overseas_degrade_ok": ov["degrade_ok"],
+                           "overseas_degrade_missing": ov["degrade_missing"],
+                           "overseas_tag": ov["tag"],
+                           "overseas_reason": ov["reason"] if ov["enabled"] else "",
+                           "overseas_sox_pct": ov["sox_pct"],
                            "fundflow_below_vwap": g["fundflow_below_vwap"],
                            "fundflow_veto_reason": g["fundflow_veto_reason"]}}
 
@@ -1108,6 +1355,10 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
                                 else "降权模式" if g["daily_downweight"] else "放行"),
              "📰 宏观风控：%s" % ("⛔ 刹车中 — " + (g["macro_reason"] or "重大利空/市场异常")
                                 if g["macro_brake"] else "✅ 未触发（情绪与跌幅正常）"),
+             "🌍 外围分级：%s — %s" % (
+                 g["overseas_label"],
+                 g["overseas_reason"] or
+                 ("未触发（隔夜 SOX %s）" % overseas_pct_text(g["overseas_gate"]["sox_pct"]))),
              "🎛️ 市场场景：%s（止盈 %+.1f%% / %s%s）" % (
                  g["regime_label"], _as_float(g["take_profit_pct"], 3.0),
                  "允许买入" if not g["regime_block_long"] else "禁止买入",
@@ -1127,6 +1378,7 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
              FUND_VETO_NOTE, DAILY_FILTER_NOTE,
              REGIME_NOTE, STRUCTURE_NOTE, MACRO_NOTE, WINDOW_NOTE, SQUEEZE_NOTE,
              MIN_AMOUNT_NOTE, GAP_NOTE, REVERSAL_NOTE, STOP_CHECK_NOTE, CHASE_GUARD_NOTE,
+             OVERSEAS_NOTE,
              "波段窗口 %s-%s；做T首动作 %s-%s；闭环 %s-%s" % (
                  cfg.get("band_signal_open", "10:00"), cfg.get("band_signal_close", "14:50"),
                  cfg.get("t_first_start", "10:00"), cfg.get("t_first_end", "11:30"),

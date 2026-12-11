@@ -106,6 +106,27 @@ DEFAULTS = {
     "chase_guard_enabled": 1,           # 1=启用防动态追跌（今低实时变化，禁止贴着最低点接飞刀）
     "chase_bounce_pct": 0.5,            # 现价需严格 > Today_Low ×(1+0.5%) 才允许买入
     "chase_guard_scope": "all",         # all=所有买入信号 / entry_only=仅空仓建仓买点
+    # ── v10 外围分级联动风控（全天候动态） ──
+    "overseas_enabled": 1,
+    "overseas_night_scan_clock": "09:00",    # 每日 9:00 抓隔夜 SOX 常规收盘涨跌幅（当天只刷一次）
+    "overseas_live_ttl_seconds": 60,         # 盘中实时外围数据缓存，避免 3 秒刷新打爆接口
+    "overseas_market_open": "09:30",
+    "overseas_morning_end": "10:00",         # 分级风控起始
+    "overseas_intraday_end": "14:50",        # 分级风控结束
+    "overseas_high_nq_pct": -2.5,            # 高危：纳指期指跌幅 > 2.5%
+    "overseas_high_us_pct": -5.0,            # 高危：费半期指 / 英伟达跌幅 > 5.0%
+    "overseas_high_asia_pct": -3.0,          # 高危：日韩核心半导体跌幅 > 3.0%
+    "overseas_degrade_nq_pct": -1.5,         # 降级：纳指期指 1.5%~2.5%
+    "overseas_degrade_us_pct": -3.0,         # 降级：费半期指 / 英伟达 3.0%~5.0%
+    "overseas_degrade_asia_pct": -2.0,       # 降级：日韩核心半导体 2.0%~3.0%
+    "overseas_degrade_vol_ratio": 0.4,       # 降级放行：极度地量 < 20 日均量 40%
+    "overseas_degrade_require_vol": 1,
+    "overseas_degrade_require_above_vwap": 1,
+    "overseas_degrade_require_fund_inflow": 1,
+    "overseas_vol_ma_period": 20,
+    "overseas_news_focus_keywords": "半导体设备,晶圆厂,晶圆,国产替代,出口管制,光刻,刻蚀,存储,集成电路,封装,制程,代工,产能,设备,材料,补贴,制裁,关税,费半,SOX,芯片",
+    "overseas_news_block_micro": 1,          # 过滤单一个股/微观异动新闻
+    "overseas_news_block_clickbait": 1,      # 过滤纯标题党
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -993,31 +1014,88 @@ def _push_source_alert(cfg, store, info):
 # ══════════════════════════════════════════════════════════════════
 # 四、辅助信息（后台仍计算：微信文案用，前端 05 面板已隐藏）
 # ══════════════════════════════════════════════════════════════════
-def _sox(cfg):
+def _sina_quote(symbols):
+    """新浪 hq.sinajs.cn 批量外围行情（gbk），返回 {symbol: [字段...]}；失败返回 {}。
+
+    实测可用代码：gb_$sox（费半现货常规收盘）、gb_soxx（半导体 ETF，
+    作费半期指代理）、gb_nvda、gb_$ndx、hf_NQ（纳指期指）、
+    int_nikkei（日经225）、b_KOSPI（韩国 KOSPI）。int_sox 已失效。
+    """
     try:
-        m = re.search(r'="([^"]+)"', _get("https://hq.sinajs.cn/list=" + str(cfg.get("sox_symbol") or "int_sox"),
-                                          headers={"Referer": "https://finance.sina.com.cn"},
-                                          encoding="gbk", timeout=4) or "")
-        if m:
-            nums = []
-            for x in m.group(1).split(","):
-                try:
-                    nums.append(float(x))
-                except Exception:
-                    pass
-            for v in reversed(nums):
-                if -30 < v < 30:
-                    return v
+        txt = _get("https://hq.sinajs.cn/list=" + ",".join(symbols),
+                   headers={"Referer": "https://finance.sina.com.cn"},
+                   encoding="gbk", timeout=5) or ""
+        out = {}
+        for line in txt.splitlines():
+            m = re.search(r'var\s+hq_str_([^=]+)="([^"]*)"', line)
+            if m and m.group(2).strip():
+                out[m.group(1).strip()] = m.group(2).split(",")
+        return out
+    except Exception as e:
+        LOG.warning("新浪外围行情异常：%s", str(e)[:120])
+        return {}
+
+
+def _gb_pct(f):
+    """新浪 gb_ 系列：常规收盘涨跌幅 [2] 复合盘后/夜盘涨跌幅 [22] → 综合涨跌幅。"""
+    if not f or len(f) < 3:
+        return None
+    try:
+        pct = float(f[2])
+        after = 0.0
+        if len(f) > 22:
+            try:
+                after = float(f[22])
+            except Exception:
+                after = 0.0
+        return round(((1 + pct / 100.0) * (1 + after / 100.0) - 1) * 100, 3)
     except Exception:
-        pass
+        return None
+
+
+def _hf_pct(f):
+    """新浪 hf_ 外盘期货：(当前价 [0] / 昨结算 [7] - 1) × 100。"""
+    if not f or len(f) < 9:
+        return None
+    cur, prev = safe_float(f[0]), safe_float(f[7]) or safe_float(f[8])
+    if cur > 0 and prev > 0:
+        return round((cur / prev - 1) * 100, 3)
+    return None
+
+
+def _index_pct(f):
+    """新浪 int_ / b_ 全球指数：涨跌幅位于 [3]。"""
+    if not f or len(f) < 4:
+        return None
+    try:
+        return round(float(f[3]), 3)
+    except Exception:
+        return None
+
+
+def _sox(cfg):
+    """隔夜 SOX 常规收盘涨跌幅：新浪 gb_$sox → akshare 新版日线兜底。
+
+    注：akshare 1.20.45 起 index_us_stock_sina 已更名 index_us_daily_sina。
+    """
+    sym = str(cfg.get("sox_symbol") or "gb_$sox").strip()
+    q = _sina_quote([sym, "gb_sox"])
+    v = _gb_pct(q.get(sym) or q.get("gb_sox"))
+    if v is not None:
+        return v
     if ak is not None:
-        try:
-            df = ak.index_us_stock_sina(symbol=".SOX")
-            a, b = safe_float(df.iloc[-1].get("close")), safe_float(df.iloc[-2].get("close"))
-            if a and b:
-                return (a / b - 1) * 100
-        except Exception:
-            pass
+        for name in ("index_us_daily_sina", "index_us_stock_sina"):
+            fn = getattr(ak, name, None)
+            if fn is None:
+                continue
+            try:
+                rows = _df_rows(fn(symbol=".SOX"), 5)
+                a = safe_float(rows[-1].get("close")) if rows else 0.0
+                b = safe_float(rows[-2].get("close")) if len(rows) >= 2 else 0.0
+                if a and b:
+                    return round((a / b - 1) * 100, 3)
+            except Exception:
+                pass
     return None
 
 
@@ -1082,6 +1160,238 @@ POS_WORDS = {"突破": 1.8, "创新高": 1.8, "超预期": 1.8, "大涨": 1.8, "
              "增长": 1.2, "放量": 1.0, "复苏": 1.5}
 
 
+# ══════════════════════════════════════════════════════════════════
+# 四-C、外围联动风控（v10 全天候动态，取代死板隔夜判定）
+#   隔夜底色：每日一次抓 SOX 常规收盘涨跌幅；
+#   盘中实时：日经225 / KOSPI / 纳指期指 NQ / 费半期指(以 SOXX ETF 代理)
+#             / 英伟达 NVDA，60 秒缓存，逐项独立容错。
+#   原则：任一指标取不到 → None 并跳过该项判定，绝不因缺数据误触发防守。
+# ══════════════════════════════════════════════════════════════════
+OVERSEAS_KEY = "overseas_market"
+OVERSEAS_HIGH_KEY = "overseas_high_lock"
+OVERSEAS_HIGH_TYPE = "overseas_high_notice"
+
+
+def fetch_overseas_night(cfg, now=None):
+    """隔夜 SOX 常规收盘涨跌幅（新浪 gb_$sox → SOXX 代理 → akshare 日线）。"""
+    now = now or now_cn()
+    sox, src = None, ""
+    sym = str(cfg.get("sox_symbol") or "gb_$sox").strip()
+    q = _sina_quote([sym, "gb_sox", "gb_soxx"])
+    f = q.get(sym) or q.get("gb_sox")
+    v = _gb_pct(f)
+    if v is not None:
+        sox, src = v, "sina:" + sym
+    else:
+        v2 = _gb_pct(q.get("gb_soxx"))
+        if v2 is not None:
+            sox, src = v2, "sina:gb_soxx(ETF代理)"
+    if sox is None and ak is not None:
+        for name in ("index_us_daily_sina", "index_us_stock_sina"):
+            fn = getattr(ak, name, None)
+            if fn is None:
+                continue
+            try:
+                rows = _df_rows(fn(symbol=".SOX"), 5)
+                a = safe_float(rows[-1].get("close")) if rows else 0.0
+                b = safe_float(rows[-2].get("close")) if len(rows) >= 2 else 0.0
+                if a and b:
+                    sox, src = round((a / b - 1) * 100, 3), "akshare:" + name
+                    break
+            except Exception:
+                pass
+    return {"sox_pct": sox, "sox_source": src or "unavailable",
+            "sox_at": str((f or ["", "", "", ""])[3] if f else "")[:19],
+            "date": rules.today_key(now), "at": iso_cn(now), "at_ts": now.timestamp(),
+            "available": sox is not None}
+
+
+def fetch_overseas_live(cfg, now=None):
+    """盘中实时外围水温：亚洲（日经/KOSPI）+ 美股夜盘（纳指期指/费半/英伟达）。"""
+    now = now or now_cn()
+    q = _sina_quote(["int_nikkei", "b_KOSPI", "hf_NQ", "gb_soxx",
+                     "gb_$sox", "gb_nvda", "gb_$ndx"])
+    live = {
+        "nikkei_pct": _index_pct(q.get("int_nikkei")),
+        "kospi_pct": _index_pct(q.get("b_KOSPI")),
+        "nq_pct": _hf_pct(q.get("hf_NQ")),
+        "sox_fut_pct": _gb_pct(q.get("gb_soxx")) if _gb_pct(q.get("gb_soxx")) is not None
+                       else _gb_pct(q.get("gb_$sox")),
+        "nvda_pct": _gb_pct(q.get("gb_nvda")),
+        "ndx_pct": _gb_pct(q.get("gb_$ndx")),
+        # 日韩核心半导体个股：新浪无稳定免费源，留空（UI 显示 —），以 KOSPI 为亚洲代理
+        "hynix_pct": None,
+        "tokyo_electron_pct": None,
+    }
+    sources = {k: "sina" for k, v in live.items() if v is not None}
+    if live["sox_fut_pct"] is not None:
+        sources["sox_fut_pct"] = "sina:gb_soxx(费半期指代理)"
+    if live["kospi_pct"] is not None and live["hynix_pct"] is None:
+        sources["hynix_pct"] = "KOSPI代理(个股源不可用)"
+    live["sources"] = sources
+    live["at"] = iso_cn(now)
+    live["at_ts"] = now.timestamp()
+    live["available"] = any(live[k] is not None for k in
+                            ("nikkei_pct", "kospi_pct", "nq_pct", "sox_fut_pct", "nvda_pct"))
+    return live
+
+
+def fetch_overseas(cfg, store=None, now=None, force=False, force_night=False):
+    """带 StateStore 缓存的外围快照：隔夜按天刷一次，盘中实时按 TTL 刷。
+
+    云端休眠导致 08:30 cron 漏跑时，当日首轮巡检会自动补抓（need_night）。
+    """
+    now = now or now_cn()
+    store = store or StateStore(cfg)
+    ttl = max(15, int(safe_float(cfg.get("overseas_live_ttl_seconds"), 60)))
+    try:
+        c = store.get(OVERSEAS_KEY, {}) or {}
+    except Exception:
+        c = {}
+    c = c if isinstance(c, dict) else {}
+    night = c.get("night") if isinstance(c.get("night"), dict) else {}
+    live = c.get("live") if isinstance(c.get("live"), dict) else {}
+    today = rules.today_key(now)
+    need_night = bool(force or force_night or night.get("date") != today
+                      or (night.get("sox_pct") is None and
+                          now.timestamp() - safe_float(night.get("at_ts")) > 300))
+    m = now.hour * 60 + now.minute
+    in_live_window = (rules._hhmm(cfg.get("overseas_market_open", "09:30")) <= m <=
+                       rules._hhmm(cfg.get("overseas_intraday_end", "14:50")))
+    need_live = bool(force or (in_live_window and
+                     (now.timestamp() - safe_float(live.get("at_ts")) > ttl)))
+    if need_night:
+        try:
+            night = fetch_overseas_night(cfg, now)
+        except Exception as e:
+            LOG.warning("隔夜 SOX 抓取异常：%s", str(e)[:120])
+            night = dict(night, available=False, at_ts=now.timestamp())
+    if need_live:
+        try:
+            live = fetch_overseas_live(cfg, now)
+        except Exception as e:
+            LOG.warning("外围实时抓取异常：%s", str(e)[:120])
+            live = dict(live, available=False, at_ts=now.timestamp())
+    out = {"enabled": int(safe_float(cfg.get("overseas_enabled"), 1)) == 1,
+           "night": night, "live": live, "date": today,
+           "at": iso_cn(now), "at_ts": now.timestamp(),
+           "note": ("数据源：新浪 hq.sinajs.cn 免费行情；akshare 作 SOX 日线兜底。"
+                    "任一指标不可用时跳过该项判定，绝不误杀。")}
+    if need_night or need_live:
+        try:
+            store.set(OVERSEAS_KEY, out)
+        except Exception as e:
+            LOG.warning("外围快照落库失败（本轮仍可用）：%s", str(e)[:120])
+    return out
+
+
+def overseas_volume_shrink(cfg, snap, bars, minutes, now=None):
+    """今日量能 / 20 日均量（按交易时间进度折算），判定「极度缩量」。
+
+    腾讯日K用「手」、快照用「股」，单位不一致时自动做 100 倍归一；
+    仍异常则退化为分时 5min/前30min 等效口径并标注 proxy。
+    数据不足时保守判定为「未极度缩量」（不放行）。
+    """
+    now = now or now_cn()
+    n = max(3, int(safe_float(cfg.get("overseas_vol_ma_period"), 20)))
+    thr = safe_float(cfg.get("overseas_degrade_vol_ratio"), 0.4)
+    vols = [safe_float(b.get("volume")) for b in (bars or []) if isinstance(b, dict)]
+    vols = [v for v in vols if v > 0]
+    ma = sum(vols[-n:]) / len(vols[-n:]) if len(vols) >= max(3, n // 2) else None
+    today_vol = safe_float((snap or {}).get("volume"))
+    rows = (minutes or {}).get("rows") or []
+    cvols = [safe_float(r.get("volume")) for r in rows if isinstance(r, dict)]
+    cvols = [v for v in cvols if v > 0]
+    if len(cvols) >= 3 and cvols[-1] > cvols[0] * 1.5 and all(
+            cvols[i] >= cvols[i - 1] - 1e-6 for i in range(1, len(cvols))):
+        cvols = [cvols[0]] + [max(0.0, cvols[i] - cvols[i - 1])
+                              for i in range(1, len(cvols))]
+    if today_vol <= 0 and cvols:
+        today_vol = sum(cvols)
+    m = now.hour * 60 + now.minute
+    if m <= 690:
+        elapsed = max(0, min(120, m - 570))
+    elif m < 780:
+        elapsed = 120
+    else:
+        elapsed = 120 + max(0, min(120, m - 780))
+    progress = max(0.08, min(1.0, elapsed / 240.0))
+    ratio, proxy = None, False
+    if ma and ma > 0 and today_vol > 0:
+        raw = (today_vol / progress) / ma
+        for cand in (raw, raw / 100.0, raw * 100.0):
+            if 0.01 <= cand <= 20:
+                ratio, proxy = cand, False
+                break
+    if ratio is None and len(cvols) >= 35:
+        a = sum(cvols[:30]) / 30.0
+        if a > 0:
+            ratio, proxy = (sum(cvols[-5:]) / 5.0) / a, True
+    shrink = bool(ratio is not None and ratio < thr)
+    reason = ("今日量能/20日均量 = %.2f（%s，阈值 %.2f）→ %s"
+              % (ratio, "分时等效口径" if proxy else "按时间进度折算", thr,
+                 "极度地量成立" if shrink else "未达极度地量")) if ratio is not None else \
+             "量能数据不足，保守判定为未达极度地量（不放行）"
+    return {"ratio": round(ratio, 4) if ratio is not None else None,
+            "threshold": thr, "shrink": shrink, "shrink_40": shrink,
+            "shrink_50": bool(ratio is not None and ratio < 0.5), "proxy": proxy,
+            "ma20": round(ma, 0) if ma else None, "today_vol": today_vol,
+            "progress": round(progress, 3), "reason": reason}
+
+
+def apply_overseas_high(cfg, store, ov, now, guard=None):
+    """高危级别：当天首次触发即锁定，并推送一次纯事实通知（不含主观盯盘建议）。"""
+    now = now or now_cn()
+    ov = dict(ov or {})
+    today = rules.today_key(now)
+    try:
+        prev = store.get(OVERSEAS_HIGH_KEY, {}) or {}
+    except Exception:
+        prev = {}
+    locked = isinstance(prev, dict) and prev.get("date") == today and bool(prev.get("triggered"))
+    tier = rules.overseas_tier(ov, cfg, now=now, locked=locked)
+    fired = False
+    if tier["high"] and not locked:
+        try:
+            store.set(OVERSEAS_HIGH_KEY, {"date": today, "triggered": True,
+                                          "at": iso_cn(now), "reasons": tier["reasons"],
+                                          "reason": tier["reason"]})
+            locked, fired = True, True
+        except Exception as e:
+            LOG.warning("外围高危锁定落库失败：%s", str(e)[:120])
+    ov["high_locked"] = bool(locked)
+    ov["overseas_level"] = tier["level"]
+    ov["overseas_reasons"] = tier["reasons"]
+    return ov, {"fired": fired, "locked": locked, "tier": tier}
+
+
+def render_overseas_high(cfg, ov, tier, now=None):
+    """高危通知微信正文（标题严格使用用户指定原文，只陈述事实与影响）。"""
+    now = now or now_cn()
+    ov = ov if isinstance(ov, dict) else {}
+    tier = tier if isinstance(tier, dict) else {}
+    night = ov.get("night") if isinstance(ov.get("night"), dict) else {}
+    live = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+    p = rules.overseas_pct_text
+    title = rules.OVERSEAS_HIGH_MSG % p(live.get("nq_pct") or tier.get("nq_pct"))
+    L = ["### " + title, "",
+         "🕐 触发时刻：%s（分级窗口 %s）" % (iso_cn(now), tier.get("window") or "10:00-14:50"),
+         "", "**触发条件**："]
+    for i, r in enumerate(tier.get("high_hits") or [], 1):
+        L.append("%d. %s" % (i, r))
+    if not tier.get("high_hits"):
+        L.append("（今日高危已锁定）")
+    L += ["", "**外围实时水温**：",
+          "- 🌍 隔夜 SOX 收盘：%s" % p(night.get("sox_pct")),
+          "- 🇺🇸 纳指期指 %s ｜ 费半期指 %s ｜ 英伟达 %s" %
+          (p(live.get("nq_pct")), p(live.get("sox_fut_pct")), p(live.get("nvda_pct"))),
+          "- 🇯🇵 日经 %s ｜ 韩国KOSPI %s" %
+          (p(live.get("nikkei_pct")), p(live.get("kospi_pct"))),
+          "", "🔒 **影响**：当天全部买入信号（波段建仓 / 正T低吸）已暂停；止损与清仓信号不受影响。",
+          "", "> 程序信号仅为量化风控提示，非投资建议。"]
+    return title, "\n".join(L)
+
+
 def _df_rows(df, limit=80):
     """把 akshare DataFrame 安全转成 dict 列表（列名以实测 1.20.76 为准）。"""
     if df is None:
@@ -1117,6 +1427,33 @@ def _news_item(title, summary, when, source):
         return None
     return {"title": (t or s)[:120], "summary": s[:300], "time": str(when or "")[:19],
             "source": source}
+
+
+_NEWS_MICRO_PAT = re.compile(
+    r"(?<!\d)(?:60|68|00|30|83|87|43|92)\d{4}(?!\d)|[（(]\s*\d{6}\s*[)）]")
+_MICRO_WORDS = ("涨停", "跌停", "龙虎榜", "游资", "个股", "股价", "盘中异动", "换手率",
+                "连板", "打板", "机构席位", "振幅", "龙虎榜数据")
+_CLICKBAIT = ("重磅", "突发", "震惊", "惊天", "炸了", "沸腾", "狂飙", "血洗", "史诗级",
+              "惊人", "罕见", "刷屏", "十倍", "翻倍", "暴涨", "疯涨", "崩了", "要变天", "紧急")
+
+
+def _news_focus_score(it, focus, cfg):
+    """新闻分层：2=半导体设备/晶圆厂/国产替代/出口管制等板块核心 / 1=一般宏观 / 0=其他。
+
+    同时标记「单一个股微观异动」与「纯标题党」，避免局部新闻污染情绪评分。
+    """
+    title = str(it.get("title") or "")
+    text = title + " " + str(it.get("summary") or "")
+    tier = (2 if any(k in text for k in focus) else
+            1 if any(k in text for k in MACRO_KEYWORDS) else 0)
+    micro = bool(_NEWS_MICRO_PAT.search(title)) or any(w in title for w in _MICRO_WORDS)
+    click = sum(1 for w in _CLICKBAIT if w in title)
+    blocked = False
+    if int(safe_float(cfg.get("overseas_news_block_micro"), 1)) == 1 and micro and tier < 2:
+        blocked = True
+    if int(safe_float(cfg.get("overseas_news_block_clickbait"), 1)) == 1 and click >= 2 and tier < 2:
+        blocked = True
+    return tier, blocked
 
 
 def fetch_news_ak(cfg, now=None, limit=None):
@@ -1170,15 +1507,23 @@ def fetch_news_ak(cfg, now=None, limit=None):
             seen.add(k)
             uniq.append(it)
     items = uniq
-    hit = [x for x in items if any(k in (x["title"] + x["summary"]) for k in focus)]
-    if len(hit) < 3:
-        extra = [x for x in items if x not in hit and any(k in (x["title"] + x["summary"]) for k in MACRO_KEYWORDS)]
-        hit += extra
-    if len(hit) < 3:
-        hit += [x for x in items if x not in hit]
-    out = {"items": hit[:cap], "sources": used, "total": len(items), "focus_hits": len(hit),
+    # ── 新闻过滤：优先板块核心（半导体设备/晶圆厂/国产替代/出口管制），
+    #    过滤单一个股微观异动与纯标题党，避免局部新闻导致情绪误判 ──
+    scored, dropped = [], 0
+    for idx, it in enumerate(items):
+        tier, blocked = _news_focus_score(it, focus, cfg)
+        if blocked:
+            dropped += 1
+            continue
+        scored.append((tier, idx, it))
+    scored.sort(key=lambda z: (-z[0], z[1]))
+    ranked = [z[2] for z in scored] or items
+    out = {"items": ranked[:cap], "sources": used, "total": len(items),
+           "focus_hits": sum(1 for z in scored if z[0] >= 2),
+           "filtered_micro": dropped,
            "cctv": "新闻联播" in used, "akshare": bool(used), "fallback": False,
-           "updated_at": iso_cn(now), "reason": ""}
+           "updated_at": iso_cn(now),
+           "reason": ("已过滤 %d 条单一个股/标题党新闻，聚焦板块核心" % dropped) if dropped else ""}
     if not used:
         # akshare 全挂：退回原有东财快讯接口，保证链路不断
         out["fallback"] = True
@@ -1289,8 +1634,8 @@ def fetch_sentiment(cfg, store=None, now=None, force=False):
                 "date": rules.today_key(now)}
 
 
-def build_macro_risk(cfg, snap, sentiment, now=None):
-    """把情绪评分与实时涨跌幅翻译成规则层可用的双刹车开关（不联网）。"""
+def build_macro_risk(cfg, snap, sentiment, now=None, overseas=None):
+    """把情绪评分、实时涨跌幅与外围分级快照翻译成规则层可用的刹车开关（不联网）。"""
     now = now or now_cn()
     sent = sentiment if isinstance(sentiment, dict) else {}
     snap = snap if isinstance(snap, dict) else {}
@@ -1318,6 +1663,18 @@ def build_macro_risk(cfg, snap, sentiment, now=None):
            "notes": ["宏观风控：" + x for x in reasons] if reasons else
                     ["宏观风控：情绪 %s（%s），未触发刹车" % (
                         ("%+.2f" % score) if score is not None else "不可用", out_engine(sent))]}
+    ov = overseas if isinstance(overseas, dict) else {}
+    out["overseas"] = ov
+    if ov.get("enabled"):
+        n = ov.get("night") if isinstance(ov.get("night"), dict) else {}
+        l = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+        p = rules.overseas_pct_text
+        out["notes"].append(
+            "外围分级：%s ｜ 隔夜 SOX %s ｜ 纳指期指 %s ｜ 费半期指 %s ｜ 英伟达 %s ｜ 日经 %s ｜ KOSPI %s%s"
+            % (str(ov.get("overseas_level") or "—"), p(n.get("sox_pct")),
+               p(l.get("nq_pct")), p(l.get("sox_fut_pct")), p(l.get("nvda_pct")),
+               p(l.get("nikkei_pct")), p(l.get("kospi_pct")),
+               " ｜ 高危已锁定" if ov.get("high_locked") else ""))
     return out
 
 
@@ -2075,11 +2432,25 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
     sox = aux.get("sox_change")
     news = aux.get("news") or []
     nt = str(news[0].get("title")) if news and isinstance(news[0], dict) else "暂无相关新闻"
+    _ov = aux.get("overseas") if isinstance(aux.get("overseas"), dict) else {}
+    _on = _ov.get("night") if isinstance(_ov.get("night"), dict) else {}
+    _ol = _ov.get("live") if isinstance(_ov.get("live"), dict) else {}
+    _p = rules.overseas_pct_text
     L = ["### %s【%s】(%s)" % (prefix, label, iso_cn()), "",
          "📊 **盘面**：现价 %.4f，涨跌 %s，VWAP %.4f。" % (price, fmt_pct(pct), w), "",
          "💰 **持仓**：可用底仓 %s 份，成本 %.4f，可用资金 %s 元，当前浮动盈亏：%s 元（%s）。"
          % (format(q, ","), cost, fmt_money(cash), fmt_money(pnl), fmt_pct(pp) if pp is not None else "—"), "",
+         "🌍 **外围水温（触发时刻 %s）**：" % iso_cn(),
+         "- 🇺🇸 纳指期指 %s ｜ 费半期指 %s ｜ 英伟达 %s" %
+         (_p(_ol.get("nq_pct")), _p(_ol.get("sox_fut_pct")), _p(_ol.get("nvda_pct"))),
+         "- 🇯🇵 日经 %s ｜ 韩国KOSPI %s ｜ SK海力士 %s" %
+         (_p(_ol.get("nikkei_pct")), _p(_ol.get("kospi_pct")), _p(_ol.get("hynix_pct"))),
+         "- 🌙 隔夜 SOX 收盘 %s" % _p(_on.get("sox_pct")), "",
          "📰 **辅助**：费半涨跌 %s。[%s]" % (fmt_pct(sox) if sox is not None else "—", nt)]
+    # ── v10：降级放行标签（逆势独立三条件已满足） ──
+    if str(metrics.get("overseas_tag") or ""):
+        L += ["", "🌍 " + str(metrics["overseas_tag"]) +
+              " 外围承压：已满足极度地量 + 价格严格站上 VWAP + 主力资金净流入，按逆势独立放行。"]
     # ── v8：跳空自动战术（纯后台）+ 极值反转豁免，微信文案附带说明 ──
     if str(metrics.get("gap_note") or ""):
         L += ["", "🕘 " + str(metrics["gap_note"])]
@@ -2275,7 +2646,14 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         bars = fetch_daily(cfg)
         aux = fetch_aux(cfg)
         ff = fetch_fundflow(cfg)
+        # ── v10：外围快照（隔夜按天缓存 + 盘中实时按 TTL 缓存） ──
+        ov = fetch_overseas(cfg, store=store, now=now)
+        aux = dict(aux, overseas=ov)
         mctx = build_market_context(cfg, snap, bars, ff, vwap=minutes.get("vwap"))
+        # ── v10：极度地量（20 日均量 40%）供降级级别裁决 ──
+        ovvol = overseas_volume_shrink(cfg, snap, bars, minutes, now)
+        mctx = dict(mctx, overseas_vol=ovvol)
+        res["overseas_vol"] = ovvol
         gap = build_gap_plan(cfg, snap, bars=bars, store=store, now=now)
         reg = (rules.detect_regime(bars, cfg, now) if cfg.get("regime_enabled", 1) else
                {"regime": "shock", "label": "震荡期", "allow_buy": True,
@@ -2285,16 +2663,36 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         res["gap"] = {"mode": gap.get("mode"), "gap_pct": gap.get("gap_pct"),
                       "label": gap.get("label"), "triggered": gap.get("triggered"),
                       "message": gap.get("message"), "reason": gap.get("reason")}
-        # ── v6：宏观与新闻风控（akshare 新闻 + 大模型情绪 + 双刹车） ──
+        # ── v6 + v10：宏观与新闻风控（akshare 新闻 + 大模型情绪 + 双刹车 + 外围分级） ──
         sent = fetch_sentiment(cfg, store, now)
-        macro = build_macro_risk(cfg, snap, sent, now)
+        # v10：高危当天锁定并推送一次纯事实通知（不含主观盯盘建议）
+        ov, ohigh = apply_overseas_high(cfg, store, ov, now, guard=g)
+        aux = dict(aux, overseas=ov)
+        macro = build_macro_risk(cfg, snap, sent, now, overseas=ov)
         mctx = dict(mctx, macro_risk=macro)
+        if ohigh["fired"]:
+            tk, why = g.try_acquire_daily(OVERSEAS_HIGH_TYPE)
+            if tk:
+                ht, hd = render_overseas_high(cfg, ov, ohigh["tier"], now)
+                if push(cfg, ht, hd):
+                    g.mark_daily_sent(OVERSEAS_HIGH_TYPE, tk,
+                                      {"level": "high", "nq_pct": ohigh["tier"].get("nq_pct")})
+                    res["messages"].append("外围高危：已推送微信通知，今日买入信号全部静默")
+                else:
+                    g.release_daily(OVERSEAS_HIGH_TYPE, tk)
+                    res["messages"].append("外围高危：微信通知推送失败，锁已释放")
+        res["overseas"] = {"level": ohigh["tier"]["level"], "label": ohigh["tier"]["label"],
+                           "reason": ohigh["tier"]["reason"], "high": ohigh["tier"]["high"],
+                           "degrade": ohigh["tier"]["degrade"], "locked": ohigh["locked"],
+                           "night": ov.get("night") or {}, "live": ov.get("live") or {},
+                           "vol": ovvol}
         res["macro"] = {"score": macro.get("score"), "engine": macro.get("engine"),
                         "news_brake": macro["news_brake"], "crash_brake": macro["crash_brake"],
                         "brake": macro["brake"], "reason": macro["reason"],
                         "pct": macro.get("pct"), "news_count": macro["news_count"],
                         "cctv": macro["cctv"], "scan_reason": str(sent.get("reason") or "")[:140],
-                        "scanned": bool(sent.get("items")) or sent.get("score") is not None}
+                        "scanned": bool(sent.get("items")) or sent.get("score") is not None,
+                        "overseas_level": ohigh["tier"]["level"]}
         if macro["brake"]:
             tk, why = g.try_acquire_daily(MACRO_BRAKE_TYPE)
             if tk:
@@ -2326,7 +2724,12 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                             "macro_brake": macro["brake"], "macro_score": macro.get("score"),
                             "macro_engine": macro.get("engine"),
                             "macro_news_brake": macro["news_brake"],
-                            "macro_crash_brake": macro["crash_brake"]}
+                            "macro_crash_brake": macro["crash_brake"],
+                            "overseas_level": ohigh["tier"]["level"],
+                            "overseas_label": ohigh["tier"]["label"],
+                            "overseas_high": ohigh["tier"]["high"],
+                            "overseas_degrade": ohigh["tier"]["degrade"],
+                            "overseas_reason": ohigh["tier"]["reason"]}
         pos = store.get("position", {}) or {}
         pos = pos if isinstance(pos, dict) else {}
         state = store.snapshot()
@@ -2413,6 +2816,10 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                             res["notes"].append(CHASE_LOG + "｜" + str(_chase.get("reason") or ""))
                         (g.release_daily if is_t else g.release)(t, tk)
                         continue
+            # ── v10：外围降级放行标签（标题 + 正文同步） ──
+            if s.get("overseas_tag"):
+                met["overseas_tag"] = s["overseas_tag"]
+                met["title_tag"] = str(met.get("title_tag") or "") + str(s["overseas_tag"])
             title, desp = render_message(cfg, t, snap, pos, aux, met, s.get("t_phase"))
             extra = {"time": now.strftime("%H:%M"), "price": snap.get("price"),
                      "qty": int(safe_float(met.get("suggest_qty"))), "type": t}
@@ -2500,6 +2907,19 @@ def start_scheduler(cfg=None, interval=None):
         except Exception:
             LOG.exception("盘前宏观扫描异常（已吞掉）")
 
+    def overseas_night():
+        """每日 9:00 抓隔夜 SOX 常规收盘涨跌幅（云端休眠时由首轮巡检自动补抓）。"""
+        try:
+            ok, why = rules.is_trading_day()
+            if not ok:
+                return
+            r = fetch_overseas(cfg=cfg, store=StateStore(cfg), now=now_cn(), force_night=True)
+            n = r.get("night") or {}
+            LOG.info("隔夜 SOX 抓取：%s（%s）",
+                     rules.overseas_pct_text(n.get("sox_pct")), n.get("sox_source"))
+        except Exception:
+            LOG.exception("隔夜外围扫描异常（已吞掉）")
+
     try:
         s = BackgroundScheduler(timezone="Asia/Shanghai", daemon=True)
     except TypeError:
@@ -2512,6 +2932,12 @@ def start_scheduler(cfg=None, interval=None):
                   id="macro_daily", max_instances=1, coalesce=True, replace_existing=True)
     except Exception as e:
         LOG.warning("盘前日报定时器注册失败：%s", e)
+    try:
+        h2, m2 = [int(x) for x in str(cfg.get("overseas_night_scan_clock") or "09:00").split(":")[:2]]
+        s.add_job(overseas_night, "cron", hour=h2, minute=m2, day_of_week="mon-fri",
+                  id="overseas_night", max_instances=1, coalesce=True, replace_existing=True)
+    except Exception as e:
+        LOG.warning("隔夜外围定时器注册失败：%s", e)
     try:
         s.start()
     except Exception as e:
