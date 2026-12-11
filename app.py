@@ -62,6 +62,8 @@ padding:4px 10px;white-space:nowrap;background:var(--panel)}
 .regime .rk{font-size:11px;color:var(--muted)}
 .regime .rv{font-size:14px;font-weight:550}
 .regime .rnote{font-size:11px;color:var(--muted);line-height:1.5}
+.regime .rlock{margin-left:auto;align-self:center;font-size:11px;font-weight:500;
+color:var(--muted);white-space:nowrap;opacity:.9;letter-spacing:.2px}
 .section{font-size:11px;letter-spacing:2px;color:var(--muted);margin:28px 0 12px;
 border-left:2px solid var(--gold);padding-left:10px}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
@@ -91,6 +93,20 @@ display:flex;align-items:center;font-size:13px;font-weight:600;white-space:nowra
 .note{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 16px;
 font-size:12px;color:var(--muted);line-height:1.85;margin-top:10px}
 .foot{color:#4E5566;font-size:11px;text-align:center;margin-top:44px;line-height:1.8}
+/* 统一提示条：替代 Streamlit 原生 st.warning/error/info/success，避免浅黄底 + 近白字看不清 */
+.alertbar{display:flex;align-items:center;gap:12px;border-radius:12px;padding:14px 18px;
+margin:10px 0;border:1px solid;font-size:14px;font-weight:600;line-height:1.65;
+letter-spacing:.2px;color:#FFFFFF!important}
+.alertbar *{color:#FFFFFF!important}
+.alertbar .wi{font-size:17px;line-height:1;flex:0 0 auto;filter:drop-shadow(0 1px 2px rgba(0,0,0,.28))}
+.alertbar.warn{background:linear-gradient(90deg,#C23A32,#8E2622);border-color:rgba(255,92,92,.6);
+box-shadow:0 3px 16px rgba(255,92,92,.18)}
+.alertbar.err{background:linear-gradient(90deg,#B3242C,#7A1A20);border-color:rgba(255,92,92,.6);
+box-shadow:0 3px 16px rgba(255,92,92,.16)}
+.alertbar.ok{background:linear-gradient(90deg,#158A5E,#0E6042);border-color:rgba(34,197,139,.55);
+box-shadow:0 3px 16px rgba(34,197,139,.14)}
+.alertbar.info{background:linear-gradient(90deg,#2E4C7E,#1E3358);border-color:rgba(91,140,255,.5);
+box-shadow:0 3px 16px rgba(91,140,255,.12)}
 div[data-testid="stFormSubmitButton"]>button,div[data-testid="stButton"]>button{
 background:var(--panel2)!important;border:1px solid var(--line)!important;color:var(--txt)!important;border-radius:8px!important}
 div[data-testid="stTabs"] button{font-size:13px!important;font-weight:550!important}
@@ -117,6 +133,23 @@ _btn = lambda: _kw(st.button)
 _sub = lambda: _kw(st.form_submit_button)
 _cht = lambda: _kw(st.plotly_chart)
 esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+
+
+def _alert(kind, msg, icon="⚠️"):
+    """统一高对比提示条（红/绿/蓝实底 + 纯白字），不依赖 Streamlit 主题的浅色 alert。"""
+    s = str(msg if msg is not None else "").strip()
+    for p in ("⚠️ ", "✅ ", "⛔ ", "ℹ️ ", "⚠️", "✅"):
+        if s.startswith(p):
+            s = s[len(p):].lstrip()
+            break
+    st.markdown('<div class="alertbar %s"><span class="wi">%s</span><span>%s</span></div>'
+                % (kind, icon, esc(s)), unsafe_allow_html=True)
+
+
+_warn = lambda m: _alert("warn", m, "⚠️")
+_err = lambda m: _alert("err", m, "⛔")
+_ok = lambda m: _alert("ok", m, "✅")
+_info = lambda m: _alert("info", m, "ℹ️")
 
 
 def tone(v):
@@ -421,10 +454,8 @@ pct = bot.safe_float(snap.get("pct"))
 vwap = bot.safe_float((minutes or {}).get("vwap")) or bot._vwap_from_snapshot(snap) or price
 pnl = (price - cost) * qty if qty > 0 and cost > 0 and price > 0 else 0.0
 pp = (price / cost - 1) * 100 if qty > 0 and cost > 0 and price > 0 else None
-reg = (rules.detect_regime(bars, cfg) if cfg.get("regime_enabled", 1) else
-       {"regime": "shock", "label": "震荡期", "allow_buy": True,
-        "take_profit_pct": float(cfg.get("take_profit_pct", 3) or 3),
-        "exhaustion": {"enabled": False}, "reason": "场景自适应未启用，按震荡期执行"})
+# v10.2：场景状态缓存 —— 每 3 秒重绘直接读当日锁定状态，不再重算日K场景
+reg = bot.resolve_regime(cfg, bars, store=store)
 sp = bot.build_structure_plan(snap, bars, cfg, pos, regime=reg)
 struct = state.get(bot.STRUCTURE_KEY) or {}
 struct = struct if isinstance(struct, dict) else {}
@@ -488,13 +519,22 @@ tp_extra = "（上涨期放宽）" if tp > float(cfg.get("take_profit_pct", 3) o
 ma_txt = "收盘 %s / MA20 %s · MA 连升 %s 天 / 连降 %s 天" % (
     esc(reg.get("close") or "—"), esc(reg.get("ma20") or "—"),
     esc(reg.get("ma20_up_days") or 0), esc(reg.get("ma20_down_days") or 0))
+_lock_tag = ""
+if reg.get("cache_locked"):
+    _lock_tag = ('<span class="rlock">🔒 %s · 锁定于 %s（%d 根日K）</span>'
+                 % (esc(bot.REGIME_LOCK_UI),
+                    esc(str(reg.get("cache_at") or "今日")),
+                    int(bot.safe_float(reg.get("cache_bars")))))
 st.markdown('<div class="regime %s"><span class="tag">%s</span>'
             '<div class="ritem"><span class="rk">当前止盈比例</span><span class="rv">%+.1f%% %s</span></div>'
             '<div class="ritem"><span class="rk">是否允许买入</span><span class="rv" style="color:%s">%s</span></div>'
-            '<div class="ritem"><span class="rk">MA20 判定</span><span class="rnote">%s</span></div></div>'
-            % (scene_cls, scene_tag, tp, tp_extra, allow_color, allow_txt, ma_txt),
+            '<div class="ritem"><span class="rk">MA20 判定</span><span class="rnote">%s</span></div>%s</div>'
+            % (scene_cls, scene_tag, tp, tp_extra, allow_color, allow_txt, ma_txt, _lock_tag),
             unsafe_allow_html=True)
 _st_caption = str(reg.get("reason") or "")
+if reg.get("cache_locked"):
+    _st_caption += " ｜ 本次仅取到 %d 根日K，按当日锁定状态执行，不再重算" % (
+        int(bot.safe_float(reg.get("bars_used_now"))))
 if ex.get("reason"):
     _st_caption += " ｜ 衰竭豁免 A/B/C：" + str(ex.get("reason"))
 st.caption(_st_caption[:420])
@@ -530,12 +570,12 @@ with c2:
                 else:
                     _mtxt = "情绪扫描未生成：" + esc(str(
                         _m.get("scan_reason") or "本轮未执行到扫描（行情接口可能全挂）")[:100])
-                st.success("巡检完成，推送 %d 条信号 ｜ " % len(
+                _ok("巡检完成，推送 %d 条信号 ｜ " % len(
                     [x for x in r.get("signals", []) if x.get("pushed")]) + _mtxt)
             else:
-                st.error("巡检异常已兜底：" + esc(r.get("error")))
+                _err("巡检异常已兜底：" + esc(r.get("error")))
         except Exception as e:
-            st.error("巡检失败：" + esc(e))
+            _err("巡检失败：" + esc(e))
 with c3:
     auto_default = _qp_get("auto", "1") != "0"
     auto_on = st.toggle("⏱ 自动刷新（3 秒）", value=auto_default, key="auto_refresh_toggle",
@@ -612,15 +652,15 @@ st.markdown('<div class="gate">'
 
 # ── v8：最小买入金额（防手续费陷阱）静默提示，仅在因金额过小放弃交易时显示 ──
 if ruled["market_context"].get("min_amount_block"):
-    st.warning(rules.MIN_AMOUNT_UI)
+    _warn(rules.MIN_AMOUNT_UI)
 
 # ── v9：结构防线最终校验（止损线 ≥ 现价）静默提示，仅在禁止接飞刀时显示 ──
 if ruled["market_context"].get("stop_check_block"):
-    st.warning(rules.STOP_CHECK_UI)
+    _warn(rules.STOP_CHECK_UI)
 
 # ── v9.1：防动态追跌静默提示（现价贴着今日低点） ──
 if ruled["market_context"].get("chase_guard_block"):
-    st.warning(rules.CHASE_GUARD_UI)
+    _warn(rules.CHASE_GUARD_UI)
 
 # ── 宏观 + 外围分级联动风控状态条（v10：三行实时外围水温） ──
 _ms = sent_u if isinstance(sent_u, dict) else {}
@@ -737,9 +777,9 @@ if struct.get("active") and not struct.get("closed") and struct.get("frozen"):
 # v9：计算层最终校验未通过时的显式提示（区分防追跌与止损线 ≥ 现价）
 _fc = str(_s.get("final_check") or "")
 if _fc.startswith("FAIL chase_guard") and not ruled["market_context"].get("chase_guard_block"):
-    st.warning(rules.CHASE_GUARD_UI + " " + str(_s.get("reason") or ""))
+    _warn(rules.CHASE_GUARD_UI + " " + str(_s.get("reason") or ""))
 elif _fc.startswith("FAIL") and not ruled["market_context"].get("stop_check_block"):
-    st.warning(rules.STOP_CHECK_UI + " " + str(_s.get("reason") or ""))
+    _warn(rules.STOP_CHECK_UI + " " + str(_s.get("reason") or ""))
 
 st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
 tab1, tab2 = st.tabs(["分时图", "日K图"])
@@ -750,7 +790,7 @@ with tab1:
     if fi is not None:
         st.plotly_chart(fi, config=PLOT_CONFIG, **_cht())
     else:
-        st.info("分时数据暂不可用（非交易时段或行情接口降级），其余功能不受影响。")
+        _info("分时数据暂不可用（非交易时段或行情接口降级），其余功能不受影响。")
 with tab2:
     st.markdown('<div class="chart-hint">日K（红涨绿跌）+ MA5 / MA10 / MA20 + 成交量</div>',
                 unsafe_allow_html=True)
@@ -758,7 +798,7 @@ with tab2:
     if fd is not None:
         st.plotly_chart(fd, config=PLOT_CONFIG, **_cht())
     else:
-        st.info("日K 数据暂不可用，程序已降级运行，不会崩溃。")
+        _info("日K 数据暂不可用，程序已降级运行，不会崩溃。")
 st.caption("📌 手机双指缩放 / 拖动查看细节，双击复位；红色 ▲ 买点·低吸，绿色 ▼ 卖点·高抛。")
 
 st.markdown('<div class="section">03 / 持仓与资金（保存即写云端）</div>', unsafe_allow_html=True)
@@ -796,13 +836,13 @@ with st.form("position_form", border=False):
             qty, cost, cash, pos = int(nq), float(nc), float(nk), payload
             _db_health.clear()
             if ok:
-                st.success("✅ 已写入 Supabase 云端，休眠 / 重新部署后不会丢失。")
+                _ok("✅ 已写入 Supabase 云端，休眠 / 重新部署后不会丢失。")
             else:
-                st.warning("⚠️ 云端写入失败（%s）：已降级写入 data/state.json，恢复后请重新保存一次。"
+                _warn("⚠️ 云端写入失败（%s）：已降级写入 data/state.json，恢复后请重新保存一次。"
                            % esc(store.last_error or "未配置 Supabase 或 RLS 拒绝写入"))
             st.rerun()
         except Exception as e:
-            st.error("保存失败：" + esc(e))
+            _err("保存失败：" + esc(e))
 st.caption("⚙️ 以损定量的「允许单笔最大亏损金额」固定读取 config.json 的 max_loss_per_trade（当前 %s 元），界面不提供该输入框；改风险参数请编辑配置文件或 Streamlit Secrets。"
            % fm(bot.safe_float(cfg.get("max_loss_per_trade"), 100.0)))
 
@@ -828,7 +868,7 @@ with st.form("ledger_form", border=False):
         ledger.append({"side": side, "qty": int(eq), "price": float(ep),
                        "at": bot.iso_cn(), "settled": False})
         store.set("t_ledger", ledger)
-        st.success("已记录（同步写入云端），净差价已更新。")
+        _ok("已记录（同步写入云端），净差价已更新。")
         st.rerun()
 if ledger:
     st.markdown("".join(
@@ -843,22 +883,22 @@ b1, b2, b3 = st.columns([1, 1, 2])
 with b1:
     if st.button("✅ 一键结算并摊薄成本", **_btn()):
         if not sm["rounds"]:
-            st.warning("暂无可配对的回合，成本未改动。")
+            _warn("暂无可配对的回合，成本未改动。")
         elif qty <= 0 or cost <= 0:
-            st.warning("请先录入底仓数量与成本价。")
+            _warn("请先录入底仓数量与成本价。")
         else:
             try:
                 nc2 = sm["new_cost"]
                 store.set("position", {"qty": qty, "cost": nc2, "cash": cash, "updated_at": bot.iso_cn()})
                 store.set("t_ledger", [dict(e, settled=True) for e in ledger])
-                st.success("已结算：净差价 %s 元，底仓成本 %.4f → %.4f" % (fm(sm["net"]), cost, nc2))
+                _ok("已结算：净差价 %s 元，底仓成本 %.4f → %.4f" % (fm(sm["net"]), cost, nc2))
                 st.rerun()
             except Exception as e:
-                st.error("结算失败：" + esc(e))
+                _err("结算失败：" + esc(e))
 with b2:
     if st.button("🗑 清空今日账本", **_btn()):
         store.set("t_ledger", [])
-        st.success("账本已清空。")
+        _ok("账本已清空。")
         st.rerun()
 with b3:
     st.caption("⚠️ 提示：今日买入的份额需 T+1 冻结，请卖出原有底仓平T；"
@@ -872,13 +912,15 @@ with b3:
 # 原展示代码已整体移除，避免占用首屏空间；需要恢复时从版本历史取回即可。
 # ─────────────────────────────────────────────────────────────────────────
 
+_foot_lock = ('<br>🔒 ' + esc(bot.REGIME_LOCK_UI)) if reg.get("cache_locked") else ""
 st.markdown('<div class="foot">波段窗口 %s-%s ｜ 做T首动作 %s-%s ｜ 闭环 %s-%s ｜ 冷却 %s 分钟 ｜ 巡检 %s 秒<br>'
             '数据源：腾讯直连 → 东方财富 → akshare（主源失败自动切换并微信告警）<br>'
             '方向闸门：主力资金净流出否决买点 · 日线向下时日内不做多<br>'
             '持久化：Supabase REST（优先）/ data/state.json（降级）｜ 凭据：Streamlit Secrets 或环境变量<br>'
-            '页面每 3 秒自动重绘（行情缓存 60 秒）｜ 程序信号仅为量化提示，非投资建议。</div>'
+            '页面每 3 秒自动重绘（行情缓存 60 秒）｜ 程序信号仅为量化提示，非投资建议。%s</div>'
             % (esc(cfg.get("band_signal_open")), esc(cfg.get("band_signal_close")),
                esc(cfg.get("t_first_start")), esc(cfg.get("t_first_end")),
                esc(cfg.get("t_close_start")), esc(cfg.get("t_close_end")),
-               esc(cfg.get("cooldown_minutes")), esc(cfg.get("check_interval_seconds"))),
+               esc(cfg.get("cooldown_minutes")), esc(cfg.get("check_interval_seconds")),
+               _foot_lock),
             unsafe_allow_html=True)

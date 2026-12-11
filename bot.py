@@ -68,6 +68,9 @@ DEFAULTS = {
     "regime_enabled": 1,
     "regime_ma_period": 20,
     "regime_slope_days": 3,
+    # ── v10.2 新增：场景状态缓存（防日K不足 23 根导致场景高频横跳） ──
+    "regime_cache_enabled": 1,          # 当日场景锁定开关（1=启用）
+    "regime_min_bars": 23,              # 判定「日K抓全」的已收盘日K根数门槛
     "uptrend_take_profit_pct": 5.0,      # 上涨期放宽止盈（防卖飞）
     "exhaustion_vol_ratio": 0.5,         # 条件B：量 < VOL_MA20 × 此值
     "exhaustion_amplitude_pct": 2.0,     # 条件C：振幅 < 此百分比
@@ -872,6 +875,110 @@ def _bar_avg(b):
     vals = [safe_float(b.get(k)) for k in ("open", "high", "low", "close")]
     vals = [v for v in vals if v > 0]
     return sum(vals) / len(vals) if vals else None
+
+
+# ── v10.2：场景状态缓存（State Caching）────────────────────────────────
+# 免费日K接口偶尔只返回不足 23 根，detect_regime() 会直接退回「震荡期」，
+# 而页面每 3 秒重绘都会重算场景，于是【上涨期】↔【震荡期】高频横跳。
+# 方案：每个交易日第一次抓全日K并算出场景后，把完整结果写入 StateStore
+# （Supabase 当日状态 / 本地 JSON）；当天后续刷新一律读缓存、不再重算；
+# 日K不足时维持上一次成功场景，绝不降级为默认震荡期。
+REGIME_CACHE_KEY = "regime_state"
+REGIME_LOCK_UI = "场景判定：已锁定今日状态"
+
+
+def _plain_regime(cfg):
+    """场景自适应未启用时的固定标准逻辑（不缓存、不锁定）。"""
+    return {"regime": "shock", "label": "震荡期", "allow_buy": True,
+            "take_profit_pct": safe_float(cfg.get("take_profit_pct"), 3.0),
+            "exhaustion": {"enabled": False},
+            "reason": "场景自适应未启用，按震荡期执行",
+            "from_cache": False, "cache_locked": False}
+
+
+def resolve_regime(cfg, bars, store=None, now=None):
+    """带当日状态缓存的场景判定，返回与 detect_regime() 同构的 dict + 缓存标记。
+
+    · 当日已锁定 → 直接返回缓存场景（from_cache=True），不重算、不受本次日K抖动影响
+    · 新交易日 / 首次且日K完整（≥ regime_min_bars）→ 计算并写入当日缓存
+    · 日K不足 → 沿用上一次成功场景（跨日同样保留），严禁降级为震荡期
+    · 首次且无任何历史缓存 + 日K不足 → 仅此一次按标准逻辑执行，标记「未锁定」
+    """
+    now = now or now_cn()
+    store = store or StateStore(cfg)
+    today = rules.today_key(now)
+    if int(safe_float(cfg.get("regime_enabled"), 1)) != 1:
+        return _plain_regime(cfg)
+    if int(safe_float(cfg.get("regime_cache_enabled"), 1)) != 1:
+        return dict(rules.detect_regime(bars, cfg, now),
+                    from_cache=False, cache_locked=False)
+    min_bars = max(23, int(safe_float(cfg.get("regime_min_bars"), 23)))
+    try:
+        c = store.get(REGIME_CACHE_KEY, {}) or {}
+    except Exception:
+        c = {}
+    c = c if isinstance(c, dict) else {}
+    saved = c.get("regime") if isinstance(c.get("regime"), dict) else {}
+    has_saved = bool(saved.get("regime"))
+    same_day = (str(c.get("date") or "") == today)
+    try:
+        n_bars = len(rules._trading_bars(bars, now))
+    except Exception:
+        n_bars = len([b for b in (bars or []) if isinstance(b, dict)])
+    complete = n_bars >= min_bars
+
+    # 1) 当天已锁定：本次日K无论抓到几根，都直接复用，不再重新判定场景
+    if same_day and has_saved:
+        r = dict(saved)
+        r.update({"from_cache": True, "cache_locked": True,
+                  "cache_date": str(c.get("date") or ""),
+                  "cache_at": str(c.get("at") or ""),
+                  "cache_bars": int(safe_float(c.get("bars_count"), 0)),
+                  "bars_used_now": n_bars,
+                  "reason": str(saved.get("reason") or "") + " ｜ 🔒 " + REGIME_LOCK_UI})
+        return r
+
+    # 2) 新交易日 / 首次：只有日K抓全才计算并锁定当日状态
+    if complete:
+        r = dict(rules.detect_regime(bars, cfg, now))
+        clean = {k: v for k, v in r.items()
+                 if not str(k).startswith(("from_cache", "cache_", "bars_used_now",
+                                          "data_insufficient"))}
+        payload = {"date": today, "at": iso_cn(now), "at_ts": now.timestamp(),
+                   "bars_count": n_bars, "min_bars": min_bars, "regime": clean}
+        try:
+            store.set(REGIME_CACHE_KEY, payload)
+        except Exception as e:
+            LOG.warning("场景状态落库失败（本轮仍可用）：%s", str(e)[:120])
+        r.update({"from_cache": False, "cache_locked": False,
+                  "cache_date": today, "cache_at": iso_cn(now),
+                  "cache_bars": n_bars, "bars_used_now": n_bars,
+                  "cache_written": True})
+        return r
+
+    # 3) 日K不足：维持上一次成功场景，绝不降级为默认震荡期
+    if has_saved:
+        r = dict(saved)
+        r.update({"from_cache": True, "cache_locked": True,
+                  "cache_date": str(c.get("date") or ""),
+                  "cache_at": str(c.get("at") or ""),
+                  "cache_bars": int(safe_float(c.get("bars_count"), 0)),
+                  "bars_used_now": n_bars, "data_insufficient": True,
+                  "reason": (str(saved.get("reason") or "") +
+                             " ｜ ⚠️ 本次仅取到 %d 根已收盘日K（需 ≥%d 根），"
+                             "维持上一次成功场景，不降级为震荡期；待日K抓全后自动更新"
+                             % (n_bars, min_bars))})
+        return r
+
+    # 4) 首次部署且日K始终抓不全：无历史可沿用，明确标记「未锁定」
+    r = dict(rules.detect_regime(bars, cfg, now))
+    r.update({"from_cache": False, "cache_locked": False,
+              "data_insufficient": True, "bars_used_now": n_bars,
+              "cache_date": "", "cache_at": "", "cache_bars": 0,
+              "reason": (str(r.get("reason") or "") +
+                         " ｜ ⚠️ 首次运行且已收盘日K仅 %d 根（需 ≥%d 根），"
+                         "暂无历史场景可沿用，抓全后即刻锁定" % (n_bars, min_bars))})
+    return r
 
 
 def build_market_context(cfg, snap=None, bars=None, fundflow=None, vwap=None):
@@ -2655,11 +2762,16 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         mctx = dict(mctx, overseas_vol=ovvol)
         res["overseas_vol"] = ovvol
         gap = build_gap_plan(cfg, snap, bars=bars, store=store, now=now)
-        reg = (rules.detect_regime(bars, cfg, now) if cfg.get("regime_enabled", 1) else
-               {"regime": "shock", "label": "震荡期", "allow_buy": True,
-                "take_profit_pct": float(cfg.get("take_profit_pct", 3) or 3),
-                "exhaustion": {"enabled": False}, "reason": "场景自适应未启用，按震荡期执行"})
+        # v10.2：场景状态缓存（当日锁定 / 日K不足沿用上次成功场景，防高频横跳）
+        reg = resolve_regime(cfg, bars, store=store, now=now)
         mctx = dict(mctx, regime=reg, gap=gap)
+        res["regime_cache"] = {"locked": bool(reg.get("cache_locked")),
+                               "from_cache": bool(reg.get("from_cache")),
+                               "date": reg.get("cache_date"),
+                               "at": reg.get("cache_at"),
+                               "bars": reg.get("cache_bars"),
+                               "bars_now": reg.get("bars_used_now"),
+                               "regime": reg.get("regime")}
         res["gap"] = {"mode": gap.get("mode"), "gap_pct": gap.get("gap_pct"),
                       "label": gap.get("label"), "triggered": gap.get("triggered"),
                       "message": gap.get("message"), "reason": gap.get("reason")}
