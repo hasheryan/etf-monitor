@@ -149,15 +149,36 @@ box-shadow:0 2px 10px rgba(0,0,0,.22)}
 .ovboard{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 20px;padding:4px 2px 8px;
 font-size:13px;color:var(--muted);line-height:2}
 .ovboard .ov-item{white-space:nowrap}
-.ovboard .ov-num{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums;
+.ovboard .ov-num{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums;
 letter-spacing:.2px;margin-left:2px}
 .ovboard .ov-num.up{color:var(--red)!important}
 .ovboard .ov-num.down{color:var(--green)!important}
 .ovboard .ov-num.flat{color:var(--muted)!important}
 .ovboard .ov-fail{color:var(--muted);font-size:13px;font-weight:500;letter-spacing:.2px}
+/* v12.3 折叠面板：紧凑分块 HTML 卡片，取代后台日志式纯文字堆砌 */
+.logcards{display:flex;flex-direction:column;gap:10px;margin:2px 0 4px}
+.logcard{border:1px solid var(--line);border-radius:12px;background:var(--panel2);
+padding:10px 14px 12px;box-shadow:0 2px 12px rgba(0,0,0,.16)}
+.logcard .lc-h{display:flex;align-items:center;gap:8px;margin:0 0 6px;
+font-size:13px;font-weight:700;letter-spacing:.3px;color:var(--txt)}
+.logcard .lc-h .lc-no{display:inline-flex;align-items:center;justify-content:center;
+width:20px;height:20px;border-radius:6px;background:rgba(91,140,255,.16);
+color:var(--blue);font-size:11px;font-weight:700}
+.logcard .lc-h .lc-tag{margin-left:auto;font-size:10px;font-weight:500;color:var(--muted);
+border:1px solid var(--line);border-radius:999px;padding:2px 9px;white-space:nowrap}
+.logrow{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;padding:5px 0;
+border-top:1px dashed var(--line);font-size:12px;line-height:1.75}
+.logrow:first-of-type{border-top:none}
+.logrow .k{flex:0 0 132px;color:var(--muted);font-size:11px}
+.logrow .v{color:var(--txt);font-weight:500;flex:1 1 220px}
+.logrow .v .ov-num{font-size:24px}
+.logrow .mini{font-size:11px;color:var(--muted);font-weight:400}
+.logrow .ok{color:var(--green)!important;font-weight:600}
+.logrow .bad{color:var(--red)!important;font-weight:600}
+.logrow .warn{color:var(--gold)!important;font-weight:600}
 @media (max-width:820px){.lights{grid-template-columns:1fr;gap:10px}
 .light-card{min-height:0;padding:14px}.master-banner{font-size:14px;padding:8px 12px;margin:4px 0 6px}
-.ovboard{gap:2px 14px}.ovboard .ov-num{font-size:18px}}
+.ovboard{gap:2px 14px}.ovboard .ov-num{font-size:20px}.logrow .k{flex-basis:100%}}
 </style>"""
 st.markdown(CSS, unsafe_allow_html=True)
 
@@ -681,23 +702,28 @@ st.markdown('<div class="master-banner %s">%s</div>'
             % (_tr["overall"], esc(_tr["banner"]["text"])), unsafe_allow_html=True)
 
 
-def _ov_num(v):
-    """涨跌幅数字：说明文字普通大小，数字严格红涨绿跌 + 放大加粗。
+# v12.3：外围涨跌幅一律用字面色值 + 24px + 加粗的 HTML span 渲染。
+# 不用 CSS 变量（避免作用域/覆盖问题），内联 !important 压制全局 span{color:var(--txt)}
+# 及 .ovboard .ov-num 规则；看板与折叠面板卡片共用同一个函数，杜绝灰色小字数字。
+_OV_RED = "#FF5C5C"      # 涨 → 红（A 股习惯）
+_OV_GREEN = "#22C58B"    # 跌 → 绿
+_OV_MUTED = "#8B93A7"
 
-    v12.2 改用内联 style 并加 !important，压制全局 span 染色规则，
-    确保任何主题 / 样式优先级下都精确生效（不依赖 class 选择器）。
-    """
+
+def _ov_num(v, size=24):
+    """说明文字普通大小；涨跌幅数字严格红涨绿跌 + 放大加粗（HTML 内联渲染）。"""
     _t = rules.overseas_pct_text(v)
-    if isinstance(v, (int, float)) and float(v) > 0:
-        _cls, _color = "up", "var(--red)"        # 红涨
-    elif isinstance(v, (int, float)) and float(v) < 0:
-        _cls, _color = "down", "var(--green)"    # 绿跌
+    _x = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    if _x is not None and _x > 0:
+        _cls, _color = "up", _OV_RED
+    elif _x is not None and _x < 0:
+        _cls, _color = "down", _OV_GREEN
     else:
-        _cls, _color = "flat", "var(--muted)"
+        _cls, _color = "flat", _OV_MUTED
     return ('<span class="ov-num %s" style="color:%s!important;'
-            'font-size:20px!important;font-weight:700!important;'
-            'font-variant-numeric:tabular-nums;letter-spacing:.2px;">%s</span>'
-            % (_cls, _color, esc(_t)))
+            'font-size:%dpx!important;font-weight:700!important;'
+            'line-height:1.1;font-variant-numeric:tabular-nums;letter-spacing:.2px;">%s</span>'
+            % (_cls, _color, size, esc(_t)))
 
 
 _ovv = _tr["overseas_view"]
@@ -721,13 +747,28 @@ st.markdown('<div class="ovboard">%s</div>' %
 
 # ── 底层计算流水（新闻扫描 / 防线取数 / 资金流明细）默认收起 ──
 with st.expander("🔍 点击查看底层计算日志", expanded=False):
-    # v12.2：折叠面板只保留纯文本流水日志。旧版 .gate 卡片 / 红绿灯组件 /
-    # _warn 红底横幅会与上方的三态卡片和总控横幅自相矛盾，已全部移除。
-    _log = []
+    # v12.3：折叠面板改造成三块紧凑 HTML 卡片，取代后台日志式纯文字堆砌。
+    # 所有外围涨跌幅数字一律经 _ov_num() 渲染（红涨绿跌 + 24px 加粗），绝不灰色小字。
+    def _row(k, v):
+        """一行紧凑 K/V；k 一律转义，v 允许带 HTML（外围数字 / 状态色）。"""
+        return ('<div class="logrow"><span class="k">%s</span>'
+                '<span class="v">%s</span></div>' % (esc(k), v))
+
+    def _card(no, title, tag, rows):
+        return ('<div class="logcard"><div class="lc-h">'
+                '<span class="lc-no">%s</span>%s<span class="lc-tag">%s</span></div>%s</div>'
+                % (no, esc(title), esc(tag), "".join(rows)))
+
     ff = ff if isinstance(ff, dict) else {}
     _main_net = bot._num(ff.get("main_net"))
+    _fund_closed = bool(ff.get("closed")) or str(ff.get("market_phase") or "") in (
+        "closed", "offday", "preopen", "lunch")
     if not ff.get("available") or _main_net is None:
-        fund_txt = "资金流不可用 / 获取失败 → 数据盲区防守，强制红灯静默"
+        if _fund_closed:
+            fund_txt = ("已收盘 / 非交易时段：接口按时段正常关闭，"
+                        "非盘中数据盲区（不触发强制静默）")
+        else:
+            fund_txt = "盘中资金流不可用 → 数据盲区防守，强制红灯静默"
     else:
         _thr = bot.safe_float(cfg.get("fundflow_veto_outflow"), 150000000.0)
         fund_txt = "主力净额 %s%s 元 · %s · 否决线 流出>%s 且破VWAP(%.4f) · %s" % (
@@ -744,43 +785,57 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
         daily_txt = "昨日均价不可得 · 方向过滤跳过"
     gate_ok = not (mctx.get("fundflow_veto") or mctx.get("daily_block_long")
                    or (reg.get("allow_buy") is False and not ex.get("enabled")))
-    _log.append("【资金流取数】资金流否决器（东方财富）：%s" % fund_txt)
-    _log.append("  · 日线方向过滤：%s" % daily_txt)
-    _log.append("  · 方向闸门结论：%s" %
-                ("买点 / 低吸放行" if gate_ok else "买点 / 低吸强制静默"))
+    _frows = [
+        _row("资金流否决器（东方财富）", esc(fund_txt)),
+        _row("日线方向过滤", esc(daily_txt)),
+        _row("方向闸门结论",
+             '<span class="ok">买点 / 低吸放行</span>' if gate_ok else
+             '<span class="bad">买点 / 低吸强制静默</span>'),
+        _row("时段确认", '<span class="mini">%s</span>' % esc(
+            str(ff.get("phase_label") or "连续竞价（接口开放）"))),
+    ]
     if ruled["market_context"].get("min_amount_block"):
-        _log.append("  · " + rules.MIN_AMOUNT_UI + " → 已静默（防手续费陷阱）")
+        _frows.append(_row("最小买入金额", '<span class="bad">%s</span>' % esc(rules.MIN_AMOUNT_UI)))
     if ruled["market_context"].get("stop_check_block"):
-        _log.append("  · " + rules.STOP_CHECK_UI + " → 已静默（禁止接飞刀）")
+        _frows.append(_row("结构防线最终校验", '<span class="bad">%s</span>' % esc(rules.STOP_CHECK_UI)))
     if ruled["market_context"].get("chase_guard_block"):
-        _log.append("  · " + rules.CHASE_GUARD_UI + " → 已静默买入信号")
+        _frows.append(_row("防动态追跌", '<span class="bad">%s</span>' % esc(rules.CHASE_GUARD_UI)))
 
-    # ── 外围行情取数过程 + 宏观新闻扫描（纯文本流水） ──
+    # ── 卡片1：数据源抓取结果（外围数字全部走 _ov_num HTML 红绿放大） ──
     _ms = sent_u if isinstance(sent_u, dict) else {}
     _md = daily_u if isinstance(daily_u, dict) else {}
-    _op = rules.overseas_pct_text
     _on = ov.get("night") if isinstance(ov, dict) and isinstance(ov.get("night"), dict) else {}
     _ol = ov.get("live") if isinstance(ov, dict) and isinstance(ov.get("live"), dict) else {}
     _hl = state.get(bot.OVERSEAS_HIGH_KEY) or {}
     _hlocked = bool(isinstance(_hl, dict) and _hl.get("date") == today and _hl.get("triggered"))
     _tier = rules.overseas_tier(ov if isinstance(ov, dict) else {}, cfg, locked=_hlocked)
     _ost = (_tr.get("overseas_status") if isinstance(_tr, dict) else {}) or {}
-
-    def _ovlog(key, val):
-        return "获取失败" if str(_ost.get(key) or "") == "failed" else _op(val)
-
-    _log.append("【外围行情取数过程】新浪原生接口 → 腾讯兜底；Sanity Check：空 / 0 / 绝对值大于15% / 格式不符一律判获取失败")
-    _log.append("  · 🌍 隔夜底色：SOX 收盘 %s" % _ovlog("sox_pct", _on.get("sox_pct")))
-    _log.append("  · 🇺🇸 盘中实时：纳指期指 %s ｜ 英伟达 %s ｜ 费半期指 %s" % (
-        _ovlog("nq_pct", _ol.get("nq_pct")), _ovlog("nvda_pct", _ol.get("nvda_pct")),
-        _op(_ol.get("sox_fut_pct"))))
-    _log.append("  · 🇯🇵 亚洲联动：日经 %s ｜ 韩国KOSPI %s" % (
-        _ovlog("nikkei_pct", _ol.get("nikkei_pct")),
-        _ovlog("kospi_pct", _ol.get("kospi_pct"))))
-    _log.append("  · 外围分级：%s ｜ %s" % (_tier["label"], _tier["reason"]))
+    _lsrc = _ol.get("sources") if isinstance(_ol.get("sources"), dict) else {}
+    _ovlabels = [("🌍 隔夜 SOX", "sox_pct"), ("🇺🇸 纳指期指", "nq_pct"),
+                 ("🇺🇸 英伟达", "nvda_pct"), ("🇯🇵 日经225", "nikkei_pct"),
+                 ("🇰🇷 韩国 KOSPI", "kospi_pct")]
+    _ovrows = []
+    for _lab, _k in _ovlabels:
+        _stt = str(_ost.get(_k) or "")
+        _val = _ovv.get(_k)
+        if _stt == "failed" or _val is None:
+            _num = '<span class="mini">获取失败</span>'
+            _src = "新浪 / 腾讯均不可用"
+        else:
+            _num = _ov_num(_val)
+            _src = (str(_on.get("sox_source") or "—") if _k == "sox_pct"
+                    else str(_lsrc.get(_k) or "—"))
+            if _stt == "last_close":
+                _src += " · 最后一笔收盘价"
+        _ovrows.append(_row(_lab, '%s <span class="mini">%s</span>' % (_num, esc(_src))))
+    _ovrows.append(_row("请求策略", '<span class="mini">浏览器 User-Agent 伪装 + rn 随机参数 + 二次重试；'
+                        '新浪 hq.sinajs.cn 主源 → 腾讯 qt.gtimg.cn 兜底</span>'))
+    _ovrows.append(_row("数据自检", '<span class="mini">空 / 0 / 绝对值 &gt; 15% / 格式不符 / 名称含 ETF 一律判失败；'
+                        '非交易时段用「现价 vs 昨收」推算最后一笔收盘价，全源失败才显示「获取失败」</span>'))
+    _ovrows.append(_row("外围分级结论", esc(_tier["label"] + " ｜ " + _tier["reason"])))
     if _tr.get("overseas_failed"):
-        _log.append("  · 获取失败项：%s → 数据盲区防守，数据获取失败，强制静默（不显示旧缓存数字）"
-                    % "、".join(_tr["overseas_failed"]))
+        _ovrows.append(_row("获取失败项", '<span class="bad">%s</span>' %
+                            esc("、".join(_tr["overseas_failed"]) + " → 数据盲区防守，强制静默（不显示旧缓存数字）")))
     _mv = macro.get("score")
     if isinstance(_mv, (int, float)):
         _sent_txt = "AI 情绪 %+.2f · 引擎 %s · %d 条新闻%s · 扫描 %s" % (
@@ -794,15 +849,15 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
         str(_md.get("at") or "未生成")[:16],
         bot.safe_float(cfg.get("sentiment_block_threshold"), -0.8),
         bot.safe_float(cfg.get("market_crash_pct"), -5.0))
-    _log.append("【宏观与新闻风控（akshare + 大模型情绪）】%s" % _sent_txt)
-    _log.append("  · %s" % _daily_txt)
-    _log.append("  · 双刹车状态：%s" % (
+    _ovrows.append(_row("宏观与新闻风控", esc(_sent_txt)))
+    _ovrows.append(_row("盘前日报 / 阈值", esc(_daily_txt)))
+    _ovrows.append(_row("双刹车状态", esc(
         "外围高危 / 买入暂停" if _tier["high"] else
         "宏观刹车中 / 今日静默全部买入" if macro.get("brake") else
         "外围降级 / 建仓需极度地量 + 站上VWAP + 主力净流入" if _tier["degrade"] else
-        "未触发 / 买入信号按场景执行"))
+        "未触发 / 买入信号按场景执行")))
 
-    # ── 结构防线 / 以损定量 / 防动态追跌取数（纯文本流水） ──
+    # ── 卡片2：结构计算过程 ──
     _s, _p = sp["support"], sp["plan"]
     _pol = sp.get("policy") or {}
     _break_min = reg.get("break_buffer_min")
@@ -831,31 +886,43 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
             " · 防线已冻结" if struct.get("frozen") else "")
     else:
         _st_txt = "暂无结构持仓 · " + _buf_txt
-    _log.append("【结构防线取数】%s" % struct_left)
-    _log.append("【以损定量仓位精算】%s" % struct_mid)
-    _log.append("  · 结构持仓状态：%s" % _st_txt)
+    _srows = [
+        _row("结构防线", esc(struct_left)),
+        _row("以损定量仓位精算", esc(struct_mid)),
+        _row("结构持仓状态", esc(_st_txt)),
+    ]
     if _s.get("stop_override"):
-        _log.append("  · 底部衰竭反转信号：止损位已强制设为最近 3 天最低点 %.4f，买入金额已据此重算；绝对底线 %+.1f%% 不受场景影响"
-                    % (bot.safe_float(_s.get("abs_stop")), float(cfg.get("absolute_stop_pct", -3.0) or -3.0)))
+        _srows.append(_row("底部衰竭反转", esc(
+            "止损位已强制设为最近 3 天最低点 %.4f，买入金额已据此重算；绝对底线 %+.1f%% 不受场景影响"
+            % (bot.safe_float(_s.get("abs_stop")), float(cfg.get("absolute_stop_pct", -3.0) or -3.0)))))
     _chase = _s.get("chase") or {}
     if _chase.get("checked"):
-        _log.append("  · 防动态追跌实时校验：今低 %.4f / 现价 %.4f / 反弹 %+.3f%%（阈值 > %.1f%%）→ %s"
-                    % (bot.safe_float(_chase.get("today_low")), bot.safe_float(_chase.get("price")),
-                       bot.safe_float(_chase.get("bounce_pct")), bot.safe_float(_chase.get("threshold_pct")),
-                       "通过" if not _chase.get("blocked") else "已静默买入信号"))
+        _srows.append(_row("防动态追跌校验", esc(
+            "今低 %.4f / 现价 %.4f / 反弹 %+.3f%%（阈值 > %.1f%%）→ %s"
+            % (bot.safe_float(_chase.get("today_low")), bot.safe_float(_chase.get("price")),
+               bot.safe_float(_chase.get("bounce_pct")), bot.safe_float(_chase.get("threshold_pct")),
+               "通过" if not _chase.get("blocked") else "已静默买入信号"))))
     if struct.get("active") and not struct.get("closed") and struct.get("frozen"):
-        _log.append("  · 防线已冻结（%s）：止损线 %.4f 来自基准 %s，随持仓记录存入数据库；后续结构止损只比这条线，不随实时今低变化"
-                    % (str(struct.get("frozen_at") or "建仓时"),
-                       bot.safe_float(struct.get("frozen_abs_stop")),
-                       str(struct.get("frozen_basis_label") or "支撑基准")))
+        _srows.append(_row("防线已冻结", esc(
+            "%s：止损线 %.4f 来自基准 %s，随持仓记录存入数据库；后续结构止损只比这条线，不随实时今低变化"
+            % (str(struct.get("frozen_at") or "建仓时"),
+               bot.safe_float(struct.get("frozen_abs_stop")),
+               str(struct.get("frozen_basis_label") or "支撑基准")))))
     _fc = str(_s.get("final_check") or "")
     if _fc.startswith("FAIL chase_guard") and not ruled["market_context"].get("chase_guard_block"):
-        _log.append("  · 计算层最终校验：防动态追跌未通过 → %s" % str(_s.get("reason") or ""))
+        _srows.append(_row("计算层最终校验", '<span class="bad">防动态追跌未通过 → %s</span>'
+                           % esc(str(_s.get("reason") or ""))))
     elif _fc.startswith("FAIL") and not ruled["market_context"].get("stop_check_block"):
-        _log.append("  · 计算层最终校验：止损线未通过 → %s" % str(_s.get("reason") or ""))
+        _srows.append(_row("计算层最终校验", '<span class="bad">止损线未通过 → %s</span>'
+                           % esc(str(_s.get("reason") or ""))))
 
-    # 一次性输出纯文本流水日志（无卡片 / 无横幅 / 无红绿灯组件）
-    st.markdown("\n\n".join(_log))
+    # 三块紧凑 HTML 卡片一次性渲染：数据源抓取结果 / 结构计算过程 / 资金流计算过程。
+    # 不含任何旧版 .gate 卡片、红绿灯组件或横幅，避免与上方三态总控自相矛盾。
+    st.markdown('<div class="logcards">%s</div>' % (
+        _card("1", "数据源抓取结果", "外围水温 · 红涨绿跌", _ovrows) +
+        _card("2", "结构计算过程", "止损 / 仓位 / 防追跌", _srows) +
+        _card("3", "资金流计算过程", "否决器 / 方向闸门", _frows)),
+        unsafe_allow_html=True)
 
 st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
 tab1, tab2 = st.tabs(["分时图", "日K图"])

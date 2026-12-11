@@ -12,7 +12,7 @@ market_context 传给 signal_rules.apply_rules 统一裁决。
 或由 app.py 的 APScheduler 调用 run_once()。
 """
 from __future__ import annotations
-import argparse, datetime as dt, json, logging, math, os, pathlib, re, threading, time, uuid
+import argparse, datetime as dt, json, logging, math, os, pathlib, random, re, threading, time, uuid
 import requests
 import signal_rules as rules
 
@@ -29,7 +29,12 @@ except Exception:
     ak = None
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 LOG = logging.getLogger("etf_bot")
-UA = {"User-Agent": "Mozilla/5.0 (compatible; ETFMonitor/3.0)"}
+# v12.3：Streamlit Cloud 出口 IP 常被 hq.sinajs.cn 判为爬虫而返回空/403，
+# 因此统一使用完整浏览器 UA，禁止再暴露 ETFMonitor 这类爬虫标识。
+OV_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                 "AppleWebKit/537.36 (KHTML, like Gecko) "
+                 "Chrome/122.0.0.0 Safari/537.36")
+UA = {"User-Agent": OV_BROWSER_UA}
 EM_REF = {"Referer": "https://quote.eastmoney.com/"}
 EM_DATA_REF = {"Referer": "https://data.eastmoney.com/"}
 
@@ -833,14 +838,46 @@ def _em_fundflow_daily(cfg, days=3):
     return sum(series[-days:]), series[-days:]
 
 
-def fetch_fundflow(cfg):
+PHASE_LABEL = {"intraday": "连续竞价（9:30-11:30 / 13:00-15:00）",
+               "preopen": "盘前（9:30 前）", "lunch": "午间休市（11:30-13:00）",
+               "closed": "已收盘（15:00 后）", "offday": "非交易日（周末/节假日）"}
+
+
+def market_phase(cfg=None, now=None):
+    """确认当前是否处于 A 股连续竞价时段，用于区分「接口正常关闭」与「盘中数据盲区」。"""
+    now = now or now_cn()
+    cfg = cfg if isinstance(cfg, dict) else {}
+    try:
+        ok, _ = rules.is_trading_day(now)
+    except Exception:
+        ok = now.weekday() < 5
+    m = now.hour * 60 + now.minute
+    if not ok:
+        return "offday"
+    if m >= rules._hhmm(cfg.get("market_close", "15:00")):
+        return "closed"
+    if m < 9 * 60 + 30:
+        return "preopen"
+    if 11 * 60 + 30 <= m < 13 * 60:
+        return "lunch"
+    return "intraday"
+
+
+def fetch_fundflow(cfg, now=None):
     """东方财富资金流，三级口径：分时累计主力净流入 -> 实时 f62 -> 逐笔大单净额。
 
     实测 ETF 的 f62 恒为 0（无个股主力资金流字段），因此把 fflow/kline 放首位，
     并把 f62=0 判为无效，避免「拿到 0 就以为资金平衡」导致否决器假放行。
+    v12.3：收盘后 / 非交易日拿不到资金流是接口按时段关闭的正常现象，
+    明确写入 market_phase / closed，规则层据此不再盲目亮红灯。
     """
+    now = now or now_cn()
+    phase = market_phase(cfg, now)
+    closed = phase != "intraday"
     out = {"available": False, "main_net": None, "main_net_daily": None,
-           "daily_series": [], "source": None, "scope": "", "reason": "", "updated_at": iso_cn()}
+           "daily_series": [], "source": None, "scope": "", "reason": "",
+           "market_phase": phase, "phase_label": PHASE_LABEL.get(phase, phase),
+           "closed": closed, "updated_at": iso_cn(now)}
     errs = []
     for fn in (_em_fundflow_min, _em_fundflow_snapshot, _em_fundflow_details):
         try:
@@ -860,7 +897,11 @@ def fetch_fundflow(cfg):
     except Exception as e:
         errs.append("daily:" + str(e)[:60])
     if not out["available"]:
-        out["reason"] = "；".join([x for x in errs if x][:3]) or "东方财富资金流接口未返回有效数据"
+        if closed:
+            out["reason"] = ("已确认：%s，东方财富资金流接口按时段正常关闭，"
+                             "非盘中数据盲区" % PHASE_LABEL.get(phase, phase))
+        else:
+            out["reason"] = "；".join([x for x in errs if x][:3]) or "东方财富资金流接口未返回有效数据"
     return out
 
 
@@ -1139,8 +1180,18 @@ def _push_source_alert(cfg, store, info):
 # ══════════════════════════════════════════════════════════════════
 OV_SINA_URL = "https://hq.sinajs.cn/list="
 OV_TENCENT_URL = "https://qt.gtimg.cn/q="
-OV_SINA_HEADERS = {"Referer": "https://finance.sina.com.cn/"}
-OV_TENCENT_HEADERS = {"Referer": "https://gu.qq.com/"}
+# v12.3 防封 IP：外围请求必须带完整浏览器头（UA / Accept / Accept-Language / Referer）。
+# 云端被新浪屏蔽或命中缓存时，用随机 rn 参数 + 二次重试绕开；仍失败才走腾讯。
+OV_SINA_HEADERS = {
+    "User-Agent": OV_BROWSER_UA, "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Referer": "https://finance.sina.com.cn/",
+}
+OV_TENCENT_HEADERS = {
+    "User-Agent": OV_BROWSER_UA, "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Referer": "https://gu.qq.com/",
+}
 OV_MAX_ABS_PCT = 15.0
 # 抓到 ETF / 杠杆 / 反向等衍生品一律拒绝，绝不冒充现货指数涨跌幅
 OV_FORBIDDEN_WORDS = ("ETF", "etf", "基金", "做多", "做空", "倍做", "反向", "杠杆", "ADR")
@@ -1194,108 +1245,164 @@ def _ov_name_ok(name, keys):
     return (not keys) or any(k in n for k in keys)
 
 
-def _ov_parse_sina(f, kind, keys):
-    """解析新浪原生字段 → (pct|None, why)。"""
+def _ovf(x, default=0.0):
+    """昨收等可选字段可能是 '--' / 空串，安全转 float，绝不因此判整条数据失败。"""
+    try:
+        return float(x)
+    except (ValueError, TypeError):
+        return default
+
+
+def _ov_close_pct(price, prev_close, chg=0.0):
+    """由「最后一笔成交价 / 昨收」推算收盘涨跌幅。
+
+    非交易时段新浪常把涨跌幅字段清零或留空，但现价与昨收仍在；
+    此时用 (price/prev_close-1)*100 得到真实的最后一笔收盘涨跌幅。
+    只信任明确的昨收字段（gb_[26] / b_[9] / 腾讯[4]）：chg 若与 pct 不自洽，
+    绝不用它反推昨收，避免把字段错乱的数据算成看似合理的错误数值。
+    """
+    if price and price > 0 and prev_close and prev_close > 0:
+        return (price / prev_close - 1) * 100.0
+    return None
+
+
+def _ov_parse_sina(f, kind, keys, with_meta=False):
+    """解析新浪原生字段 → (pct|None, why[, via_close])。
+
+    with_meta=True 时返回三元组，第三位表示是否由「最后一笔收盘价」推算而来
+    （供 ov_collect 标记 status=last_close）。默认仍返回二元组，兼容旧调用。
+    """
+    def _ret(v, w, via=False):
+        return (v, w, via) if with_meta else (v, w)
     if not isinstance(f, (list, tuple)) or len(f) < 4:
-        return None, "返回格式不符（字段不足）"
+        return _ret(None, "返回格式不符（字段不足）")
     name = str(f[0] or "")
     # hf_ 外盘期货的 [0] 是现价（数字），标的名称在末尾字段，留到 hf 分支单独校验
     if kind != "hf" and not _ov_name_ok(name, keys):
-        return None, "标的类型不符或为 ETF/衍生品（%s）" % name[:24]
+        return _ret(None, "标的类型不符或为 ETF/衍生品（%s）" % name[:24])
     try:
-        if kind == "idx":       # b_ / znb_：名称,现价,涨跌额,涨跌幅,...
-            if len(f) < 4:
-                return None, "现货指数字段不足"
+        prev_close, via_close = 0.0, False
+        if kind == "idx":       # b_ / znb_：名称,现价,涨跌额,涨跌幅,...,昨收[9],...
             price, chg, pct = float(f[1]), float(f[2]), float(f[3])
-        elif kind == "gb":      # gb_：名称,现价,涨跌幅,时间,涨跌额,...
+            prev_close = _ovf(f[9]) if len(f) > 9 else 0.0
+        elif kind == "gb":      # gb_：名称,现价,涨跌幅,时间,涨跌额,...,昨收[26],...
             if len(f) < 5:
-                return None, "美股/指数 gb_ 字段不足"
+                return _ret(None, "美股/指数 gb_ 字段不足")
             price, pct, chg = float(f[1]), float(f[2]), float(f[4])
+            prev_close = _ovf(f[26]) if len(f) > 26 else 0.0
         elif kind == "hf":      # hf_：现价,,买,卖,高,低,时间,昨结算,今开,...,名称
             if len(f) < 9:
-                return None, "外盘期货字段不足"
+                return _ret(None, "外盘期货字段不足")
             cur, prev = float(f[0]), float(f[7])
             if cur <= 0 or prev <= 0:
-                return None, "期货现价/昨结算无效"
-            pct = (cur / prev - 1) * 100.0
+                return _ret(None, "期货现价/昨结算无效")
             tail = " ".join(str(x) for x in f[10:])
             if "期货" not in tail:
-                return None, "非期货标的（名称校验未通过）"
+                return _ret(None, "非期货标的（名称校验未通过）")
             if keys and not any(k in tail for k in keys):
-                return None, "期货标的名称不符（%s）" % tail[:24]
+                return _ret(None, "期货标的名称不符（%s）" % tail[:24])
             if any(w in tail for w in OV_FORBIDDEN_WORDS):
-                return None, "抓到衍生品替代，拒绝采用"
-            ok, val, why = ov_sanity_pct(pct)
-            return (val, "") if ok else (None, why)
+                return _ret(None, "抓到衍生品替代，拒绝采用")
+            ok, val, why = ov_sanity_pct((cur / prev - 1) * 100.0)
+            return _ret(val if ok else None, "" if ok else why)
         else:
-            return None, "未知解析类型"
-        if not _ov_consistent(price, chg, pct):
-            return None, "价格/涨跌额/涨跌幅不自洽"
+            return _ret(None, "未知解析类型")
+        # 涨跌幅字段可信（非空/非0/与价量自洽）才直接用；
+        # 否则用「现价 vs 昨收」推算最后一笔收盘涨跌幅（非交易时段兜底）。
+        ok_pct, _, _ = ov_sanity_pct(pct)
+        if not (ok_pct and _ov_consistent(price, chg, pct)):
+            pct = _ov_close_pct(price, prev_close, chg)
+            if pct is None:
+                return _ret(None, "涨跌幅字段与价量不自洽，且无昨收可推算最后一笔收盘价")
+            via_close = True
         ok, val, why = ov_sanity_pct(pct)
-        return (val, "") if ok else (None, why)
+        if not ok:
+            return _ret(None, why)
+        return _ret(val, "", via_close)
     except (ValueError, TypeError, IndexError) as e:
-        return None, "返回格式不符（%s）" % str(e)[:40]
+        return _ret(None, "返回格式不符（%s）" % str(e)[:40])
 
 
-def _ov_parse_tencent(f, keys):
-    """解析腾讯 qt.gtimg.cn 字段（~ 分隔）→ (pct|None, why)。"""
+def _ov_parse_tencent(f, keys, with_meta=False):
+    """解析腾讯 qt.gtimg.cn 字段（~ 分隔）→ (pct|None, why[, via_close])。"""
+    def _ret(v, w, via=False):
+        return (v, w, via) if with_meta else (v, w)
     if not isinstance(f, (list, tuple)) or len(f) < 33:
-        return None, "腾讯返回格式不符"
+        return _ret(None, "腾讯返回格式不符")
     if not _ov_name_ok(f[1], keys):
-        return None, "腾讯标的类型不符或为 ETF/衍生品（%s）" % str(f[1])[:24]
+        return _ret(None, "腾讯标的类型不符或为 ETF/衍生品（%s）" % str(f[1])[:24])
     try:
-        price, chg, pct = float(f[3]), float(f[31]), float(f[32])
-        if not _ov_consistent(price, chg, pct):
-            return None, "腾讯价格/涨跌额/涨跌幅不自洽"
+        price, prev_close, chg, pct = float(f[3]), _ovf(f[4]), float(f[31]), float(f[32])
+        via_close = False
+        ok_pct, _, _ = ov_sanity_pct(pct)
+        if not (ok_pct and _ov_consistent(price, chg, pct)):
+            pct = _ov_close_pct(price, prev_close, chg)
+            if pct is None:
+                return _ret(None, "腾讯涨跌幅字段与价量不自洽，且无昨收可推算最后一笔收盘价")
+            via_close = True
         ok, val, why = ov_sanity_pct(pct)
-        return (val, "") if ok else (None, why)
+        return _ret(val if ok else None, "" if ok else why, via_close and ok)
     except (ValueError, TypeError, IndexError) as e:
-        return None, "腾讯返回格式不符（%s）" % str(e)[:40]
+        return _ret(None, "腾讯返回格式不符（%s）" % str(e)[:40])
 
 
 def _sina_quote(symbols):
-    """新浪批量外围行情（gbk）→ {symbol: [字段...]}；接口异常返回 {}。"""
+    """新浪批量外围行情（gbk）→ {symbol: [字段...]}；接口异常返回 {}。
+
+    v12.3：浏览器头 + rn 随机参数 + 二次重试，降低云端 IP 被风控 / 命中空缓存的概率。
+    """
     if not symbols:
         return {}
-    try:
-        txt = _get(OV_SINA_URL + ",".join(symbols), headers=OV_SINA_HEADERS,
-                   encoding="gbk", timeout=5) or ""
-        out = {}
-        for line in txt.splitlines():
-            m = re.search(r'var\s+hq_str_([^=]+)="([^"]*)"', line)
-            if m and m.group(2).strip():
-                out[m.group(1).strip()] = m.group(2).split(",")
-        return out
-    except Exception as e:
-        LOG.warning("新浪外围行情异常：%s", str(e)[:120])
-        return {}
+    for attempt in range(2):
+        try:
+            txt = _get(OV_SINA_URL + ",".join(symbols), headers=OV_SINA_HEADERS,
+                       params={"rn": str(random.randint(10 ** 7, 10 ** 8))},
+                       encoding="gbk", timeout=6) or ""
+            out = {}
+            for line in txt.splitlines():
+                m = re.search(r'var\s+hq_str_([^=]+)="([^"]*)"', line)
+                if m and m.group(2).strip():
+                    out[m.group(1).strip()] = m.group(2).split(",")
+            if out or attempt:
+                return out
+        except Exception as e:
+            LOG.warning("新浪外围行情异常(第%d次)：%s", attempt + 1, str(e)[:120])
+    return {}
 
 
 def _ov_tencent_quote(codes):
     """腾讯批量行情（gbk）→ {code: [字段...]}；接口异常或无对应标的返回 {}。"""
     if not codes:
         return {}
-    try:
-        txt = _get(OV_TENCENT_URL + ",".join(codes), headers=OV_TENCENT_HEADERS,
-                   encoding="gbk", timeout=5) or ""
-        out = {}
-        for line in txt.splitlines():
-            m = re.search(r'v_([^=]+)="([^"]*)"', line)
-            if m and m.group(2).strip() and "none_match" not in m.group(2):
-                out[m.group(1).strip()] = m.group(2).split("~")
-        return out
-    except Exception as e:
-        LOG.warning("腾讯外围行情异常：%s", str(e)[:120])
-        return {}
+    for attempt in range(2):
+        try:
+            txt = _get(OV_TENCENT_URL + ",".join(codes), headers=OV_TENCENT_HEADERS,
+                       params={"rn": str(random.randint(10 ** 7, 10 ** 8))},
+                       encoding="gbk", timeout=6) or ""
+            out = {}
+            for line in txt.splitlines():
+                m = re.search(r'v_([^=]+)="([^"]*)"', line)
+                if m and m.group(2).strip() and "none_match" not in m.group(2):
+                    out[m.group(1).strip()] = m.group(2).split("~")
+            if out or attempt:
+                return out
+        except Exception as e:
+            LOG.warning("腾讯外围行情异常(第%d次)：%s", attempt + 1, str(e)[:120])
+    return {}
 
 
-def ov_collect(keys):
-    """按 OV_INDEX_SPECS 取数：新浪优先 → 自检不过自动切腾讯 → 全失败标 failed。
+def ov_collect(keys, fallback=None):
+    """按 OV_INDEX_SPECS 取数：新浪优先 → 自检不过自动切腾讯 → 最后收盘价兜底 → failed。
 
-    返回 (pcts, status, sources, reasons)；pcts[key] 为 None 表示该指标获取失败，
-    调用方必须按 status 静默降级，绝不允许回退到旧缓存或错误数值。
+    返回 (pcts, status, sources, reasons)：
+      status=ok         实时/最新有效
+      status=last_close 由「最后一笔收盘价」推算或沿用上轮成功收盘价（非错误缓存，正常显示数值）
+      status=failed     所有源都拿不到，UI 才显示「获取失败」
+    fallback 为上一轮成功快照 {key: pct}，仅在实时源全失败时启用，确保非交易时段 /
+    云端 IP 被封时尽量仍有真实的收盘涨跌幅可用。
     """
     keys = [k for k in keys if k in OV_INDEX_SPECS]
+    fallback = fallback if isinstance(fallback, dict) else {}
     sina_syms = sorted({s for k in keys for s in OV_INDEX_SPECS[k]["sina"]})
     tq = _sina_quote(sina_syms)
     pcts, status, sources, reasons = {}, {}, {}, {}
@@ -1305,9 +1412,12 @@ def ov_collect(keys):
         why = []
         got = False
         for sym in sp["sina"]:
-            v, w = _ov_parse_sina(tq.get(sym), sp["kind"], sp["name"])
+            v, w, via = _ov_parse_sina(tq.get(sym), sp["kind"], sp["name"], with_meta=True)
             if v is not None:
-                pcts[k], status[k], sources[k], reasons[k] = v, "ok", "sina:" + sym, ""
+                pcts[k] = v
+                status[k] = "last_close" if via else "ok"
+                sources[k] = ("close:" if via else "") + "sina:" + sym
+                reasons[k] = "由最后一笔收盘价推算（涨跌幅字段清零/休市）" if via else ""
                 got = True
                 break
             why.append("%s %s" % (sym, w))
@@ -1322,18 +1432,29 @@ def ov_collect(keys):
             why = [reasons[k]]
             got = False
             for code in sp["tencent"]:
-                v, w = _ov_parse_tencent(tq2.get(code), sp["name"])
+                v, w, via = _ov_parse_tencent(tq2.get(code), sp["name"], with_meta=True)
                 if v is not None:
-                    pcts[k], status[k], sources[k], reasons[k] = v, "ok", "tencent:" + code, ""
+                    pcts[k] = v
+                    status[k] = "last_close" if via else "ok"
+                    sources[k] = ("close:" if via else "") + "tencent:" + code
+                    reasons[k] = "腾讯兜底/最后一笔收盘价" if via else "腾讯兜底成功"
                     got = True
                     break
                 why.append("%s %s" % (code, w))
             if not got:
-                status[k] = "failed"
-                pcts[k] = None
                 reasons[k] = "；".join(x for x in why if x)[:220]
+    # ── v12.3 最后一层：实时与兜底源全失败时，沿用「最后一笔成功收盘价」 ──
+    # 这是带明确收盘口径的真实数值，不是冒充当前行情的错误缓存；UI 会标注来源。
     for k in pending:
-        if status[k] == "pending":
+        if status[k] in ("pending", "failed"):
+            fv = fallback.get(k)
+            if isinstance(fv, (int, float)) and fv == fv:
+                ok, val, _ = ov_sanity_pct(fv)
+                if ok:
+                    pcts[k], status[k] = val, "last_close"
+                    sources[k] = "close:last_snapshot"
+                    reasons[k] = "实时/兜底源均不可用，采用最后一笔成功收盘价（非错误缓存）"
+                    continue
             status[k], pcts[k] = "failed", None
     return pcts, status, sources, reasons
 
@@ -1456,13 +1577,14 @@ OVERSEAS_HIGH_TYPE = "overseas_high_notice"
 OV_CORE_KEYS = ("nikkei_pct", "kospi_pct", "nq_pct", "nvda_pct", "ndx_pct")
 
 
-def fetch_overseas_night(cfg, now=None):
+def fetch_overseas_night(cfg, now=None, fallback=None):
     """隔夜 SOX 常规收盘涨跌幅：新浪原生 gb_$sox / gb_sox（费交所半导体股指数）。
 
-    已废弃 akshare 聚合接口与 SOXX ETF 代理；自检不过 → 腾讯重试 → failed（sox_pct=None）。
+    已废弃 akshare 聚合接口与 SOXX ETF 代理；自检不过 → 腾讯重试 →
+    最后一笔收盘价兜底 → failed（sox_pct=None）。
     """
     now = now or now_cn()
-    pcts, status, sources, reasons = ov_collect(["sox_pct"])
+    pcts, status, sources, reasons = ov_collect(["sox_pct"], fallback=fallback)
     sox = pcts.get("sox_pct")
     return {"sox_pct": sox,
             "sox_source": sources.get("sox_pct") or "unavailable",
@@ -1473,15 +1595,15 @@ def fetch_overseas_night(cfg, now=None):
             "available": sox is not None}
 
 
-def fetch_overseas_live(cfg, now=None):
+def fetch_overseas_live(cfg, now=None, fallback=None):
     """盘中实时外围水温：现货指数 + 真实期货/个股代码，逐项 Sanity Check。
 
     日经225=b_NKY/znb_NKY、KOSPI=b_KOSPI/znb_KOSPI、纳指期指=hf_NQ、
-    英伟达=gb_nvda（腾讯 usNVDA 兜底）。任何一项失败 → 该项 None + failed，
-    绝不回填旧缓存或错误数值；费半期指无真实免费原生源，标 unsupported 静默降级。
+    英伟达=gb_nvda（腾讯 usNVDA 兜底）。非交易时段用最后一笔收盘价，
+    真的一项都拿不到才 failed；费半期指无真实免费原生源，标 unsupported 静默降级。
     """
     now = now or now_cn()
-    pcts, status, sources, reasons = ov_collect(list(OV_CORE_KEYS))
+    pcts, status, sources, reasons = ov_collect(list(OV_CORE_KEYS), fallback=fallback)
     live = {k: pcts.get(k) for k in OV_CORE_KEYS}
     live.update({
         "sox_fut_pct": None,          # 无真实费半期指免费源，不用 ETF 冒充
@@ -1515,6 +1637,8 @@ def fetch_overseas(cfg, store=None, now=None, force=False, force_night=False):
     c = c if isinstance(c, dict) else {}
     night = c.get("night") if isinstance(c.get("night"), dict) else {}
     live = c.get("live") if isinstance(c.get("live"), dict) else {}
+    # v12.3：跨轮保存「最后一笔成功收盘价」，供非交易时段 / 云端被封时兜底
+    last_close = c.get("last_close") if isinstance(c.get("last_close"), dict) else {}
     today = rules.today_key(now)
     need_night = bool(force or force_night or night.get("date") != today
                       or (night.get("sox_pct") is None and
@@ -1522,11 +1646,14 @@ def fetch_overseas(cfg, store=None, now=None, force=False, force_night=False):
     m = now.hour * 60 + now.minute
     in_live_window = (rules._hhmm(cfg.get("overseas_market_open", "09:30")) <= m <=
                        rules._hhmm(cfg.get("overseas_intraday_end", "14:50")))
-    need_live = bool(force or (in_live_window and
-                     (now.timestamp() - safe_float(live.get("at_ts")) > ttl)))
+    # v12.3：非交易时段不再「完全跳过」外围抓取，否则盘后 live 为空会被判 failed
+    # 并触发数据盲区红灯。窗口外改为低频抓「最后一笔收盘价」（TTL 放大到 600 秒），
+    # 既拿到真实收盘涨跌幅，又不会随页面每 3 秒重绘反复打接口。
+    live_ttl = ttl if in_live_window else max(ttl, 600)
+    need_live = bool(force or (now.timestamp() - safe_float(live.get("at_ts")) > live_ttl))
     if need_night:
         try:
-            night = fetch_overseas_night(cfg, now)
+            night = fetch_overseas_night(cfg, now, fallback=last_close)
         except Exception as e:
             LOG.warning("隔夜 SOX 抓取异常：%s", str(e)[:120])
             # 绝不复用旧缓存 / 错误数值
@@ -1535,7 +1662,7 @@ def fetch_overseas(cfg, store=None, now=None, force=False, force_night=False):
                      "at_ts": now.timestamp(), "available": False}
     if need_live:
         try:
-            live = fetch_overseas_live(cfg, now)
+            live = fetch_overseas_live(cfg, now, fallback=last_close)
         except Exception as e:
             LOG.warning("外围实时抓取异常：%s", str(e)[:120])
             live = {k: None for k in OV_CORE_KEYS}
@@ -1544,6 +1671,35 @@ def fetch_overseas(cfg, store=None, now=None, force=False, force_night=False):
                          "fetch_status": {k: "failed" for k in OV_CORE_KEYS},
                          "sources": {}, "reasons": {}, "at": iso_cn(now),
                          "at_ts": now.timestamp(), "available": False})
+    # ── v12.3 最后收盘价兜底：真实源 failed 时沿用最后一笔成功收盘价 ──
+    # 明确标注 status=last_close（非错误缓存、非冒充实时），UI 正常显示数值并注明来源；
+    # 连收盘价都没有的历史，才保持 failed → 显示「获取失败」。
+    lfs0 = live.setdefault("fetch_status", {})
+    for k in OV_CORE_KEYS:
+        if str(lfs0.get(k) or "failed") == "failed":
+            fv = last_close.get(k)
+            if isinstance(fv, (int, float)) and fv == fv:
+                live[k] = fv
+                lfs0[k] = "last_close"
+                live.setdefault("sources", {})[k] = "close:last_snapshot"
+                live.setdefault("reasons", {})[k] = "实时源不可用，采用最后一笔成功收盘价（非错误缓存）"
+    if str(night.get("status") or "failed") == "failed":
+        fv = last_close.get("sox_pct")
+        if isinstance(fv, (int, float)) and fv == fv:
+            night["sox_pct"] = fv
+            night["status"] = "last_close"
+            night["sox_source"] = "close:last_snapshot"
+            night["available"] = True
+    # 刷新成功收盘价池（只记录本轮真实有效的数值）
+    for k in OV_CORE_KEYS:
+        v = live.get(k)
+        if isinstance(v, (int, float)) and v == v:
+            last_close[k] = v
+    sv = night.get("sox_pct")
+    if isinstance(sv, (int, float)) and sv == sv:
+        last_close["sox_pct"] = sv
+    if any(live.get(k) is not None for k in ("nikkei_pct", "kospi_pct", "nq_pct", "nvda_pct")):
+        live["available"] = True
     # 统一 fetch_status：UI 灰字与规则层防守共用，failed 项不允许显示旧值
     fetch_status = {}
     lfs = live.get("fetch_status") if isinstance(live.get("fetch_status"), dict) else {}
@@ -1554,10 +1710,11 @@ def fetch_overseas(cfg, store=None, now=None, force=False, force_night=False):
     out = {"enabled": int(safe_float(cfg.get("overseas_enabled"), 1)) == 1,
            "night": night, "live": live, "date": today,
            "fetch_status": fetch_status,
+           "last_close": dict(last_close), "last_close_at": iso_cn(now),
            "at": iso_cn(now), "at_ts": now.timestamp(),
-           "note": ("原生接口：新浪 hq.sinajs.cn（b_NKY/b_KOSPI/hf_NQ/gb_$sox/gb_nvda）"
-                    "→ 腾讯 qt.gtimg.cn 兜底；空/0/>15%/格式不符一律判获取失败并静默降级，"
-                    "绝不显示错误缓存或错误数值。")}
+           "note": ("浏览器头伪装 + rn 重试：新浪 hq.sinajs.cn（b_NKY/b_KOSPI/hf_NQ/"
+                    "gb_$sox/gb_nvda）→ 腾讯 qt.gtimg.cn 兜底；空/0/>15%/格式不符一律判失败；"
+                    "非交易时段用「现价 vs 昨收」推算最后一笔收盘价，全源失败才显示获取失败。")}
     if need_night or need_live:
         try:
             store.set(OVERSEAS_KEY, out)

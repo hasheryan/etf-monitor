@@ -122,11 +122,15 @@ DATA_BLIND_MSG = "数据获取失败，强制静默"
 DATA_BLIND_OV = "外围数据获取失败（%s）→ 数据盲区防守，" + DATA_BLIND_MSG
 DATA_BLIND_FUND = "主力资金数据获取失败 / 显示「不可用」→ 数据盲区防守，" + DATA_BLIND_MSG
 BANNER_BLIND = "🚫 数据获取失败，强制静默（含建仓与正T低吸）"
+# v12.3：收盘后 / 非交易日资金流接口按时段关闭属正常现象，不盲目红灯。
+# 由数据层 fetch_fundflow() 明确确认并写入 closed / market_phase，规则层只认该契约字段。
+FUND_CLOSED_OK = "已收盘 / 非交易时段：资金流接口按时段正常关闭（非盘中数据盲区），不触发强制静默"
 LIGHT_NOTE = (
-    "🚦 三态红绿灯总控（v12.2）：【宏观与外围】高危/降级/正常三态，"
-    "叠加国内新闻情绪 < -0.8 红灯、-0.8~-0.5 黄灯；外围数据获取失败一律红灯（数据盲区防守）。"
+    "🚦 三态红绿灯总控（v12.3）：【宏观与外围】高危/降级/正常三态，"
+    "叠加国内新闻情绪 < -0.8 红灯、-0.8~-0.5 黄灯；外围数据获取失败一律红灯（数据盲区防守），"
+    "但采用「最后一笔收盘价」的 last_close 不算失败。"
     "【主力资金】净流出 >3.0亿 且破 VWAP 红灯、1.0~3.0亿 且破 VWAP 黄灯（须极度缩量）、"
-    "流出 <1.0亿 或净流入 绿灯；资金流获取失败 / 显示不可用一律红灯。"
+    "流出 <1.0亿 或净流入 绿灯；盘中数据盲区红灯，但收盘后/非交易日接口按时段关闭不红灯。"
     "【结构防跌】仅红绿两态，创新低或距今低反弹 <0.5% 为红灯，VWAP 仅作展示不参与判定。"
     "任一红灯静默全部空仓建仓与正T低吸（反T高抛卖出不受限）；仅黄灯时建仓需极度苛刻、"
     "做T正常执行但推送附【环境承压】；全绿按早盘做T / 尾盘建仓时间铁律执行。")
@@ -326,7 +330,8 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         绝不降级防守、绝不透出旧缓存数字。
     卡片2 主力资金（红/黄/绿）：净流出 >3.0亿 且破 VWAP → 红；
         1.0~3.0亿 且破 VWAP → 黄；流出 <1.0亿 / 净流入 / 未破 VWAP → 绿。
-        v12.2：资金流获取失败 / 显示「不可用」→ 强制红灯「数据盲区防守」。
+        v12.2：盘中资金流获取失败 / 显示「不可用」→ 强制红灯「数据盲区防守」。
+        v12.3：收盘后 / 非交易日经数据层确认接口按时段关闭 → 绿灯 + 明示原因，不盲目红灯。
     卡片3 结构防跌（仅红/绿，严禁黄灯）：创新低或距今低反弹 <0.5% → 红；
         反弹 >0.5% → 绿；数据不可得跳过拦截（不误杀）。VWAP 仅作展示，不参与灯态判定。
     """
@@ -393,16 +398,16 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         """failed 项一律显示「获取失败」，绝不透出旧缓存数值。"""
         return "获取失败" if str(fstat.get(key) or "") == "failed" else overseas_pct_text(val)
 
+    # v12.3：卡片1 只给风控结论，外围涨跌幅数字统一收敛到「外围数据看板」与
+    # 折叠面板卡片，且一律用红绿放大 HTML 渲染；此处不再罗列 11px 灰色小字数字。
     c1_lines = [
-        "隔夜 SOX %s ｜ 纳指期指 %s ｜ 费半期指 %s ｜ 英伟达 %s"
-        % (_ov_disp("sox_pct", night.get("sox_pct")), _ov_disp("nq_pct", live.get("nq_pct")),
-           _ov_disp("sox_fut_pct", live.get("sox_fut_pct")),
-           _ov_disp("nvda_pct", live.get("nvda_pct"))),
-        "日经 %s ｜ KOSPI %s ｜ 情绪 %s ｜ 外围分级 %s"
-        % (_ov_disp("nikkei_pct", live.get("nikkei_pct")),
-           _ov_disp("kospi_pct", live.get("kospi_pct")),
-           ("%+.2f" % score) if score is not None else "不可用", tier["label"]),
+        "外围水温（SOX / 纳指期指 / 英伟达 / 日经 / KOSPI）详见下方「外围数据看板」",
+        "情绪 %s ｜ 外围分级 %s ｜ 卡片仅展示风控结论"
+        % (("%+.2f" % score) if score is not None else "不可用", tier["label"]),
     ]
+    if failed_labels:
+        c1_lines.append(DATA_BLIND_MSG + "：" + "、".join(failed_labels)
+                        + " 获取失败（不显示旧缓存数字）")
 
     # ── 卡片2：主力资金（阈值科学化） ──
     net = ff.get("main_net")
@@ -412,12 +417,19 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     f_yel_thr = abs(_as_float(cfg.get("light_fund_yellow_outflow", FUND_LIGHT_YELLOW_OUTFLOW),
                               FUND_LIGHT_YELLOW_OUTFLOW))
     c2_red, c2_yel = [], []
-    # v12.2 防瞎眼交易：资金流获取失败 / 显示「不可用」→ 强制红灯，绝不绿灯正常放行。
-    # 真实链路 fetch_fundflow() 必定返回带 available / main_net 的 dict；
-    # 空 dict 只出现在未接入该模块的历史测试桩，视为「不参与判定」，避免误伤旧回归。
-    fund_blind = bool(ff) and (ff.get("available") is False or net is None)
+    # v12.2 防瞎眼交易：盘中资金流获取失败 → 强制红灯。
+    # v12.3：收盘后 / 非交易日 fetch_fundflow() 会先确认接口是否按时段关闭，并写入
+    # closed / market_phase；这类「正常关闭」不是数据盲区，绝不盲目红灯（否则天天误封）。
+    # 规则层只读数据层契约字段，不自行猜时间，避免测试桩 / 时钟差异造成误判。
+    fund_unavailable = bool(ff) and (ff.get("available") is False or net is None)
+    fund_closed = bool(ff) and (
+        ff.get("closed") is True or
+        str(ff.get("market_phase") or "") in ("closed", "offday", "preopen", "lunch"))
+    fund_blind = fund_unavailable and not fund_closed
     if fund_blind:
         c2_red.append(DATA_BLIND_FUND)
+    elif fund_closed and fund_unavailable:
+        pass  # 盘后接口正常关闭：不红灯、不静默，理由在 c2_reason 明确写出
     elif net is not None:
         outflow = -net
         if outflow > f_red_thr and below_vwap:
@@ -428,14 +440,19 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
                           % (outflow / 1e8))
     c2_level = LIGHT_RED if c2_red else LIGHT_YELLOW if c2_yel else LIGHT_GREEN
     c2_hits = c2_red + c2_yel
-    c2_reason = "；".join(c2_hits) if c2_hits else (
-        "净流出 < 1.0 亿 / 净流入 / 未破 VWAP，正常放行")
+    if c2_hits:
+        c2_reason = "；".join(c2_hits)
+    elif fund_closed and fund_unavailable:
+        c2_reason = FUND_CLOSED_OK
+    else:
+        c2_reason = "净流出 < 1.0 亿 / 净流入 / 未破 VWAP，正常放行"
     c2_lines = [
         "主力净额 %s 元 ｜ 现价 %.4f / VWAP %.4f（%s）"
         % (("%+.0f" % net) if net is not None else "不可用", price, vwap,
            "已跌破" if below_vwap else "站上"),
-        "红灯线 流出 > %.1f 亿 + 破 VWAP ｜ 黄灯线 %.1f~%.1f 亿 + 破 VWAP"
-        % (f_red_thr / 1e8, f_yel_thr / 1e8, f_red_thr / 1e8),
+        "红灯线 流出 > %.1f 亿 + 破 VWAP ｜ 黄灯线 %.1f~%.1f 亿 + 破 VWAP ｜ 时段确认 %s"
+        % (f_red_thr / 1e8, f_yel_thr / 1e8, f_red_thr / 1e8,
+           str(ff.get("phase_label") or "连续竞价（接口开放）")),
     ]
 
     # ── 卡片3：结构防跌（仅红绿，严禁黄灯） ──
@@ -539,6 +556,8 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
             "degrade_missing": missing, "overseas_view": overseas_view,
             "overseas_status": dict(fstat), "overseas_failed": failed_labels,
             "data_blind": data_blind, "fund_blind": fund_blind,
+            "fund_closed": fund_closed, "fund_unavailable": fund_unavailable,
+            "fund_phase": str(ff.get("phase_label") or ""),
             "overseas_tier": tier, "chase_guard": cg, "score": score,
             "main_net": net, "below_vwap": below_vwap,
             "red_names": red_names, "yellow_names": yel_names, "notes": notes}
