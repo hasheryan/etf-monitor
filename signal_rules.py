@@ -116,11 +116,18 @@ SENT_LIGHT_YELLOW = -0.5                  # -0.8 ~ -0.5 → 黄灯
 BANNER_RED = "🚫 今日买入信号已暂停（含建仓与正T低吸）"
 BANNER_YELLOW = "⚠️ 风控承压：仅允许极度缩量的独立/做T信号"
 BANNER_GREEN = "✅ 环境安全：早盘留意做T信号，尾盘留意建仓信号"
+# v12.2 数据盲区防守（防瞎眼交易）：核心数据获取失败一律强制红灯，
+# 绝不「降级防守」、绝不绿灯放行、绝不透出旧缓存数字。
+DATA_BLIND_MSG = "数据获取失败，强制静默"
+DATA_BLIND_OV = "外围数据获取失败（%s）→ 数据盲区防守，" + DATA_BLIND_MSG
+DATA_BLIND_FUND = "主力资金数据获取失败 / 显示「不可用」→ 数据盲区防守，" + DATA_BLIND_MSG
+BANNER_BLIND = "🚫 数据获取失败，强制静默（含建仓与正T低吸）"
 LIGHT_NOTE = (
-    "🚦 三态红绿灯总控（v12）：【宏观与外围】高危/降级/正常三态，"
-    "叠加国内新闻情绪 < -0.8 红灯、-0.8~-0.5 黄灯；"
+    "🚦 三态红绿灯总控（v12.2）：【宏观与外围】高危/降级/正常三态，"
+    "叠加国内新闻情绪 < -0.8 红灯、-0.8~-0.5 黄灯；外围数据获取失败一律红灯（数据盲区防守）。"
     "【主力资金】净流出 >3.0亿 且破 VWAP 红灯、1.0~3.0亿 且破 VWAP 黄灯（须极度缩量）、"
-    "流出 <1.0亿 或净流入 绿灯；【结构防跌】仅红绿两态，创新低或距今低反弹 <0.5% 或未站上 VWAP 为红灯。"
+    "流出 <1.0亿 或净流入 绿灯；资金流获取失败 / 显示不可用一律红灯。"
+    "【结构防跌】仅红绿两态，创新低或距今低反弹 <0.5% 为红灯，VWAP 仅作展示不参与判定。"
     "任一红灯静默全部空仓建仓与正T低吸（反T高抛卖出不受限）；仅黄灯时建仓需极度苛刻、"
     "做T正常执行但推送附【环境承压】；全绿按早盘做T / 尾盘建仓时间铁律执行。")
 
@@ -315,10 +322,13 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
 
     卡片1 宏观与外围（红/黄/绿）：外围高危或情绪 < -0.8 或宏观异常 → 红；
         外围降级区间或情绪 -0.8~-0.5 → 黄；其余绿。
+        v12.2：外围数据获取失败（fetch_status=failed）→ 强制红灯「数据盲区防守」，
+        绝不降级防守、绝不透出旧缓存数字。
     卡片2 主力资金（红/黄/绿）：净流出 >3.0亿 且破 VWAP → 红；
-        1.0~3.0亿 且破 VWAP → 黄；流出 <1.0亿 / 净流入 / 未破 VWAP / 数据不可用 → 绿。
-    卡片3 结构防跌（仅红/绿，严禁黄灯）：创新低或距今低反弹 <0.5%、或未运行在 VWAP 上方 → 红；
-        反弹 >0.5% 且站上 VWAP → 绿；数据不可得跳过拦截（不误杀）。
+        1.0~3.0亿 且破 VWAP → 黄；流出 <1.0亿 / 净流入 / 未破 VWAP → 绿。
+        v12.2：资金流获取失败 / 显示「不可用」→ 强制红灯「数据盲区防守」。
+    卡片3 结构防跌（仅红/绿，严禁黄灯）：创新低或距今低反弹 <0.5% → 红；
+        反弹 >0.5% → 绿；数据不可得跳过拦截（不误杀）。VWAP 仅作展示，不参与灯态判定。
     """
     cfg = cfg if isinstance(cfg, dict) else {}
     mc = market_context if isinstance(market_context, dict) else {}
@@ -361,8 +371,9 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         c1_yel.append("国内新闻情绪 %+.2f 落在 %+.2f ~ %+.2f" % (score, s_red, s_yel))
     if mr.get("crash_brake"):
         c1_red.append("宏观异常刹车：" + str(mr.get("reason") or "当日跌幅超过市场异常线"))
-    # ── 外围数据获取失败（Sanity Check 未通过 / 多源兜底全失败）→ 黄灯降级防守 ──
-    #    红灯优先；只有明确标记 failed 的核心指标才触发，窗口外/无快照不误伤。
+    # ── v12.2 外围数据获取失败 → 强制红灯（数据盲区防守，防瞎眼交易） ──
+    #    绝不允许「降级防守」、绝不允许绿灯放行、绝不允许透出旧缓存数字。
+    #    只有明确标记 failed 的核心指标才触发，窗口外/无快照不误伤；红灯压过任何黄灯。
     fstat = ov.get("fetch_status") if isinstance(ov.get("fetch_status"), dict) else {}
     if not fstat:
         fstat = live.get("fetch_status") if isinstance(live.get("fetch_status"), dict) else {}
@@ -371,18 +382,25 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
                       ("nq_pct", "纳指期指"), ("nvda_pct", "英伟达"),
                       ("sox_pct", "隔夜SOX"))
                      if str(fstat.get(k) or "") == "failed"]
-    if failed_labels and not c1_red:
-        c1_yel.append("外围数据获取失败（" + "、".join(failed_labels) + "）→ 降级防守")
+    if failed_labels:
+        c1_red.append(DATA_BLIND_OV % "、".join(failed_labels))
     c1_level = LIGHT_RED if c1_red else LIGHT_YELLOW if c1_yel else LIGHT_GREEN
     c1_hits = c1_red + c1_yel
     c1_reason = "；".join(c1_hits) if c1_hits else (
         "外围与新闻情绪均未触发降级，国内买点正常放行")
+
+    def _ov_disp(key, val):
+        """failed 项一律显示「获取失败」，绝不透出旧缓存数值。"""
+        return "获取失败" if str(fstat.get(key) or "") == "failed" else overseas_pct_text(val)
+
     c1_lines = [
         "隔夜 SOX %s ｜ 纳指期指 %s ｜ 费半期指 %s ｜ 英伟达 %s"
-        % (overseas_pct_text(night.get("sox_pct")), overseas_pct_text(live.get("nq_pct")),
-           overseas_pct_text(live.get("sox_fut_pct")), overseas_pct_text(live.get("nvda_pct"))),
+        % (_ov_disp("sox_pct", night.get("sox_pct")), _ov_disp("nq_pct", live.get("nq_pct")),
+           _ov_disp("sox_fut_pct", live.get("sox_fut_pct")),
+           _ov_disp("nvda_pct", live.get("nvda_pct"))),
         "日经 %s ｜ KOSPI %s ｜ 情绪 %s ｜ 外围分级 %s"
-        % (overseas_pct_text(live.get("nikkei_pct")), overseas_pct_text(live.get("kospi_pct")),
+        % (_ov_disp("nikkei_pct", live.get("nikkei_pct")),
+           _ov_disp("kospi_pct", live.get("kospi_pct")),
            ("%+.2f" % score) if score is not None else "不可用", tier["label"]),
     ]
 
@@ -394,7 +412,13 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     f_yel_thr = abs(_as_float(cfg.get("light_fund_yellow_outflow", FUND_LIGHT_YELLOW_OUTFLOW),
                               FUND_LIGHT_YELLOW_OUTFLOW))
     c2_red, c2_yel = [], []
-    if net is not None and ff.get("available", True) is not False:
+    # v12.2 防瞎眼交易：资金流获取失败 / 显示「不可用」→ 强制红灯，绝不绿灯正常放行。
+    # 真实链路 fetch_fundflow() 必定返回带 available / main_net 的 dict；
+    # 空 dict 只出现在未接入该模块的历史测试桩，视为「不参与判定」，避免误伤旧回归。
+    fund_blind = bool(ff) and (ff.get("available") is False or net is None)
+    if fund_blind:
+        c2_red.append(DATA_BLIND_FUND)
+    elif net is not None:
         outflow = -net
         if outflow > f_red_thr and below_vwap:
             c2_red.append("主力净流出 %.2f 亿 > %.1f 亿 且现价跌破 VWAP（坚决出逃）"
@@ -405,7 +429,7 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     c2_level = LIGHT_RED if c2_red else LIGHT_YELLOW if c2_yel else LIGHT_GREEN
     c2_hits = c2_red + c2_yel
     c2_reason = "；".join(c2_hits) if c2_hits else (
-        "净流出 < 1.0 亿 / 净流入 / 未破 VWAP / 资金流不可用，正常放行")
+        "净流出 < 1.0 亿 / 净流入 / 未破 VWAP，正常放行")
     c2_lines = [
         "主力净额 %s 元 ｜ 现价 %.4f / VWAP %.4f（%s）"
         % (("%+.0f" % net) if net is not None else "不可用", price, vwap,
@@ -458,6 +482,10 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     overall = LIGHT_RED if any_red else LIGHT_YELLOW if any_yellow else LIGHT_GREEN
     banner_text = {LIGHT_RED: BANNER_RED, LIGHT_YELLOW: BANNER_YELLOW,
                    LIGHT_GREEN: BANNER_GREEN}[overall]
+    # v12.2：数据盲区红灯时，横幅必须明确写出「数据获取失败，强制静默」
+    data_blind = bool(failed_labels or fund_blind)
+    if data_blind and overall == LIGHT_RED:
+        banner_text = BANNER_BLIND
 
     # ── 黄灯苛刻条件：按命中的黄灯卡片取并集（总控「建仓需极度苛刻」） ──
     checks = {}
@@ -483,15 +511,24 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         "degrade_missing": missing,
         "env_tag": ENV_STRESS_TAG if (any_yellow and not any_red) else "",
     }
+    def _ov_val(key, val):
+        """failed 项强制 None：UI 只显示灰色「获取失败」，绝不显示旧缓存数字。"""
+        return None if str(fstat.get(key) or "") == "failed" else val
+
     overseas_view = {
-        "sox_pct": night.get("sox_pct"), "nq_pct": live.get("nq_pct"),
-        "nvda_pct": live.get("nvda_pct"), "nikkei_pct": live.get("nikkei_pct"),
-        "kospi_pct": live.get("kospi_pct"), "sox_fut_pct": live.get("sox_fut_pct"),
+        "sox_pct": _ov_val("sox_pct", night.get("sox_pct")),
+        "nq_pct": _ov_val("nq_pct", live.get("nq_pct")),
+        "nvda_pct": _ov_val("nvda_pct", live.get("nvda_pct")),
+        "nikkei_pct": _ov_val("nikkei_pct", live.get("nikkei_pct")),
+        "kospi_pct": _ov_val("kospi_pct", live.get("kospi_pct")),
+        "sox_fut_pct": live.get("sox_fut_pct"),
     }
     red_names = [c["title"] for c in cards if c["red"]]
     yel_names = [c["title"] for c in cards if c["yellow"]]
     notes = ["三态风控：%s（红灯 %s ｜ 黄灯 %s）" %
              (banner_text, "、".join(red_names) or "无", "、".join(yel_names) or "无")]
+    if data_blind:
+        notes.append("数据盲区防守：" + DATA_BLIND_MSG + "（禁止一切买入）")
     if control["degrade_require"] and not degrade_ok:
         notes.append("黄灯苛刻条件未满足：" + "、".join(missing))
     return {"cards": cards, "card1": cards[0], "card2": cards[1], "card3": cards[2],
@@ -501,6 +538,7 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
             "control": control, "checks": checks, "degrade_ok": degrade_ok,
             "degrade_missing": missing, "overseas_view": overseas_view,
             "overseas_status": dict(fstat), "overseas_failed": failed_labels,
+            "data_blind": data_blind, "fund_blind": fund_blind,
             "overseas_tier": tier, "chase_guard": cg, "score": score,
             "main_net": net, "below_vwap": below_vwap,
             "red_names": red_names, "yellow_names": yel_names, "notes": notes}
