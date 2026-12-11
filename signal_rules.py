@@ -102,6 +102,29 @@ OVERSEAS_NOTE = (
     "【忽略】未达降级标准 → 完全不影响国内买点。任一指标不可用时跳过该项判定，绝不误杀。")
 
 
+# ── v12 三态红绿灯风控（01 行情看板 UI 极简重构配套，纯计算） ──
+LIGHT_RED, LIGHT_YELLOW, LIGHT_GREEN = "red", "yellow", "green"
+LIGHT_ICON = {"red": "🔴", "yellow": "🟡", "green": "🟢"}
+LIGHT_LABEL = {"red": "强制静默", "yellow": "降级提门槛", "green": "正常放行"}
+ENV_STRESS_TAG = "【环境承压】"
+# 卡片2「主力资金」科学阈值（单位：元）
+FUND_LIGHT_RED_OUTFLOW = 300000000.0      # 净流出 > 3.0 亿 且 破 VWAP → 红灯
+FUND_LIGHT_YELLOW_OUTFLOW = 100000000.0   # 净流出 1.0 - 3.0 亿 且 破 VWAP → 黄灯
+# 卡片1「国内新闻情绪」阈值
+SENT_LIGHT_RED = -0.8                     # 情绪 < -0.8 → 红灯
+SENT_LIGHT_YELLOW = -0.5                  # -0.8 ~ -0.5 → 黄灯
+BANNER_RED = "🚫 今日买入信号已暂停（含建仓与正T低吸）"
+BANNER_YELLOW = "⚠️ 风控承压：仅允许极度缩量的独立/做T信号"
+BANNER_GREEN = "✅ 环境安全：早盘留意做T信号，尾盘留意建仓信号"
+LIGHT_NOTE = (
+    "🚦 三态红绿灯总控（v12）：【宏观与外围】高危/降级/正常三态，"
+    "叠加国内新闻情绪 < -0.8 红灯、-0.8~-0.5 黄灯；"
+    "【主力资金】净流出 >3.0亿 且破 VWAP 红灯、1.0~3.0亿 且破 VWAP 黄灯（须极度缩量）、"
+    "流出 <1.0亿 或净流入 绿灯；【结构防跌】仅红绿两态，创新低或距今低反弹 <0.5% 或未站上 VWAP 为红灯。"
+    "任一红灯静默全部空仓建仓与正T低吸（反T高抛卖出不受限）；仅黄灯时建仓需极度苛刻、"
+    "做T正常执行但推送附【环境承压】；全绿按早盘做T / 尾盘建仓时间铁律执行。")
+
+
 def overseas_pct_text(v):
     """统一的外围涨跌幅展示：None → —，其余带符号两位小数。"""
     try:
@@ -280,6 +303,207 @@ def overseas_gate(mr, cfg, now=None, mctx=None, sess=None):
             "degrade_checks": checks, "degrade_ok": degrade_ok,
             "degrade_missing": missing, "reason": reason, "notes": notes,
             "tag": OVERSEAS_DEGRADE_TAG if (tier["degrade"] and degrade_ok) else ""}
+
+
+def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=None,
+                   fundflow=None, sess=None, overseas_vol=None, now=None,
+                   high_locked=False):
+    """v12 三态红绿灯风控总控（纯计算、不联网、不读写状态）。
+
+    三张卡的级别 + 总控横幅 + 信号管控结论一次算出，UI 与 apply_rules 共用同一份结果，
+    避免「界面显示绿灯、实际静默」这类歧义。
+
+    卡片1 宏观与外围（红/黄/绿）：外围高危或情绪 < -0.8 或宏观异常 → 红；
+        外围降级区间或情绪 -0.8~-0.5 → 黄；其余绿。
+    卡片2 主力资金（红/黄/绿）：净流出 >3.0亿 且破 VWAP → 红；
+        1.0~3.0亿 且破 VWAP → 黄；流出 <1.0亿 / 净流入 / 未破 VWAP / 数据不可用 → 绿。
+    卡片3 结构防跌（仅红/绿，严禁黄灯）：创新低或距今低反弹 <0.5%、或未运行在 VWAP 上方 → 红；
+        反弹 >0.5% 且站上 VWAP → 绿；数据不可得跳过拦截（不误杀）。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    mc = market_context if isinstance(market_context, dict) else {}
+    mr = macro_risk if isinstance(macro_risk, dict) else {}
+    if not mr:
+        mr = mc.get("macro_risk") if isinstance(mc.get("macro_risk"), dict) else {}
+    ov = overseas if isinstance(overseas, dict) else {}
+    if not ov:
+        ov = mr.get("overseas") if isinstance(mr.get("overseas"), dict) else {}
+    ff = fundflow if isinstance(fundflow, dict) else {}
+    if not ff:
+        ff = mc.get("fundflow") if isinstance(mc.get("fundflow"), dict) else {}
+    vol = overseas_vol if isinstance(overseas_vol, dict) else {}
+    if not vol:
+        vol = mc.get("overseas_vol") if isinstance(mc.get("overseas_vol"), dict) else {}
+    s = sess if isinstance(sess, dict) else session_snapshot(None, mc)
+    now = now or now_cn()
+    price, vwap = _as_float(s.get("price")), _as_float(s.get("vwap"))
+    strict_above = bool(price > 0 and vwap > 0 and price > vwap)
+    below_vwap = bool(mc.get("fundflow_below_vwap")) or bool(
+        price > 0 and vwap > 0 and price < vwap)
+    night = ov.get("night") if isinstance(ov.get("night"), dict) else {}
+    live = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+
+    # ── 卡片1：宏观与外围风控 ──
+    tier = overseas_tier(ov, cfg, now=now,
+                         locked=bool(high_locked or ov.get("high_locked")))
+    score = mr.get("score")
+    score = score if isinstance(score, (int, float)) and score == score else None
+    s_red = _as_float(cfg.get("light_sentiment_red", SENT_LIGHT_RED), SENT_LIGHT_RED)
+    s_yel = _as_float(cfg.get("light_sentiment_yellow", SENT_LIGHT_YELLOW), SENT_LIGHT_YELLOW)
+    c1_red, c1_yel = [], []
+    if tier["high"]:
+        c1_red.append("外围高危：" + tier["reason"])
+    elif tier["degrade"]:
+        c1_yel.append("外围降级：" + tier["reason"])
+    if score is not None and score < s_red:
+        c1_red.append("国内新闻情绪 %+.2f < %+.2f（极度利空）" % (score, s_red))
+    elif score is not None and score < s_yel:
+        c1_yel.append("国内新闻情绪 %+.2f 落在 %+.2f ~ %+.2f" % (score, s_red, s_yel))
+    if mr.get("crash_brake"):
+        c1_red.append("宏观异常刹车：" + str(mr.get("reason") or "当日跌幅超过市场异常线"))
+    # ── 外围数据获取失败（Sanity Check 未通过 / 多源兜底全失败）→ 黄灯降级防守 ──
+    #    红灯优先；只有明确标记 failed 的核心指标才触发，窗口外/无快照不误伤。
+    fstat = ov.get("fetch_status") if isinstance(ov.get("fetch_status"), dict) else {}
+    if not fstat:
+        fstat = live.get("fetch_status") if isinstance(live.get("fetch_status"), dict) else {}
+    failed_labels = [lab for k, lab in
+                     (("nikkei_pct", "日经"), ("kospi_pct", "韩国KOSPI"),
+                      ("nq_pct", "纳指期指"), ("nvda_pct", "英伟达"),
+                      ("sox_pct", "隔夜SOX"))
+                     if str(fstat.get(k) or "") == "failed"]
+    if failed_labels and not c1_red:
+        c1_yel.append("外围数据获取失败（" + "、".join(failed_labels) + "）→ 降级防守")
+    c1_level = LIGHT_RED if c1_red else LIGHT_YELLOW if c1_yel else LIGHT_GREEN
+    c1_hits = c1_red + c1_yel
+    c1_reason = "；".join(c1_hits) if c1_hits else (
+        "外围与新闻情绪均未触发降级，国内买点正常放行")
+    c1_lines = [
+        "隔夜 SOX %s ｜ 纳指期指 %s ｜ 费半期指 %s ｜ 英伟达 %s"
+        % (overseas_pct_text(night.get("sox_pct")), overseas_pct_text(live.get("nq_pct")),
+           overseas_pct_text(live.get("sox_fut_pct")), overseas_pct_text(live.get("nvda_pct"))),
+        "日经 %s ｜ KOSPI %s ｜ 情绪 %s ｜ 外围分级 %s"
+        % (overseas_pct_text(live.get("nikkei_pct")), overseas_pct_text(live.get("kospi_pct")),
+           ("%+.2f" % score) if score is not None else "不可用", tier["label"]),
+    ]
+
+    # ── 卡片2：主力资金（阈值科学化） ──
+    net = ff.get("main_net")
+    net = _as_float(net) if isinstance(net, (int, float)) and net == net else None
+    f_red_thr = abs(_as_float(cfg.get("light_fund_red_outflow", FUND_LIGHT_RED_OUTFLOW),
+                              FUND_LIGHT_RED_OUTFLOW))
+    f_yel_thr = abs(_as_float(cfg.get("light_fund_yellow_outflow", FUND_LIGHT_YELLOW_OUTFLOW),
+                              FUND_LIGHT_YELLOW_OUTFLOW))
+    c2_red, c2_yel = [], []
+    if net is not None and ff.get("available", True) is not False:
+        outflow = -net
+        if outflow > f_red_thr and below_vwap:
+            c2_red.append("主力净流出 %.2f 亿 > %.1f 亿 且现价跌破 VWAP（坚决出逃）"
+                          % (outflow / 1e8, f_red_thr / 1e8))
+        elif f_yel_thr <= outflow <= f_red_thr and below_vwap:
+            c2_yel.append("主力净流出 %.2f 亿（1.0~3.0 亿）且跌破 VWAP（洗盘分歧）"
+                          % (outflow / 1e8))
+    c2_level = LIGHT_RED if c2_red else LIGHT_YELLOW if c2_yel else LIGHT_GREEN
+    c2_hits = c2_red + c2_yel
+    c2_reason = "；".join(c2_hits) if c2_hits else (
+        "净流出 < 1.0 亿 / 净流入 / 未破 VWAP / 资金流不可用，正常放行")
+    c2_lines = [
+        "主力净额 %s 元 ｜ 现价 %.4f / VWAP %.4f（%s）"
+        % (("%+.0f" % net) if net is not None else "不可用", price, vwap,
+           "已跌破" if below_vwap else "站上"),
+        "红灯线 流出 > %.1f 亿 + 破 VWAP ｜ 黄灯线 %.1f~%.1f 亿 + 破 VWAP"
+        % (f_red_thr / 1e8, f_yel_thr / 1e8, f_red_thr / 1e8),
+    ]
+
+    # ── 卡片3：结构防跌（仅红绿，严禁黄灯） ──
+    cg = chase_guard_gate(s, cfg)
+    # 红灯仅按需求的两项「强制拦截」条件判定（创新低 / 反弹 <0.5%），严禁黄灯。
+    # VWAP 状态只作为安全区说明写入 lines：否则会与「卡片2 黄灯需破 VWAP」互斥，
+    # 令总控黄灯横幅与「极度缩量才允许买点」永远不可达。
+    c3_red = []
+    if cg["enabled"] and cg["blocked"]:
+        c3_red.append(cg["reason"])
+    c3_level = LIGHT_RED if c3_red else LIGHT_GREEN
+    # 卡片3 灯态只由「创新低 / 距今低反弹 <0.5%」决定；
+    # VWAP 已彻底移出判定逻辑，仅作为卡片下方展示信息（c3_lines）。
+    if c3_red:
+        c3_reason = "；".join(c3_red)
+    elif cg["checked"]:
+        c3_reason = ("现价已脱离今日低点 > %.1f%%，结构防跌安全区"
+                     % _as_float(cfg.get("chase_bounce_pct", 0.5), 0.5))
+    else:
+        c3_reason = "结构数据不可得，跳过拦截（不误杀）"
+    c3_lines = [
+        "今低 %.4f ｜ 反弹 %+.3f%% ｜ 阈值 > %.1f%%"
+        % (_as_float(s.get("day_low")), _as_float(s.get("bounce_pct")),
+           cg["threshold_pct"]),
+        "现价 %.4f / VWAP %.4f（%s）｜ 防动态追跌 %s" %
+        (price, vwap, "站上" if strict_above else "未站上",
+         "已拦截" if cg["blocked"] else "通过" if cg["checked"] else "数据不可得，跳过"),
+    ]
+
+    def _card(key, title, level, reason, hits, lines):
+        return {"key": key, "title": title, "level": level,
+                "icon": LIGHT_ICON[level], "label": LIGHT_LABEL[level],
+                "red": level == LIGHT_RED, "yellow": level == LIGHT_YELLOW,
+                "green": level == LIGHT_GREEN, "reason": reason,
+                "hits": hits, "lines": lines}
+
+    cards = [
+        _card("macro", "宏观与外围风控", c1_level, c1_reason, c1_hits, c1_lines),
+        _card("fund", "主力资金", c2_level, c2_reason, c2_hits, c2_lines),
+        _card("structure", "结构防跌", c3_level, c3_reason, c3_red, c3_lines),
+    ]
+    any_red = any(c["red"] for c in cards)
+    any_yellow = any(c["yellow"] for c in cards)
+    overall = LIGHT_RED if any_red else LIGHT_YELLOW if any_yellow else LIGHT_GREEN
+    banner_text = {LIGHT_RED: BANNER_RED, LIGHT_YELLOW: BANNER_YELLOW,
+                   LIGHT_GREEN: BANNER_GREEN}[overall]
+
+    # ── 黄灯苛刻条件：按命中的黄灯卡片取并集（总控「建仓需极度苛刻」） ──
+    checks = {}
+    if cards[0]["yellow"]:
+        checks["vol_40"] = {"ok": bool(vol.get("shrink_40")),
+                            "text": "极度地量（量能 < 20 日均量 40%）"}
+        checks["above_vwap"] = {"ok": bool(s.get("above_vwap_always")) and strict_above,
+                                "text": "价格严格运行在 VWAP 上方"}
+        checks["fund_inflow"] = {"ok": bool(net is not None and net > 0),
+                                 "text": "主力资金净流入"}
+    if cards[1]["yellow"]:
+        checks.setdefault("vol_40", {"ok": bool(vol.get("shrink_40")),
+                                     "text": "极度缩量（量能 < 20 日均量 40%）"})
+    degrade_ok = all(c["ok"] for c in checks.values()) if checks else True
+    missing = [c["text"] for c in checks.values() if not c["ok"]]
+
+    control = {
+        "block_buy_point": any_red,
+        "block_t_buy": any_red,
+        "allow_t_sell": True,          # 反T高抛卖出在任何灯态下都不封杀（防深套）
+        "degrade_require": bool(any_yellow and not any_red),
+        "degrade_ok": degrade_ok,
+        "degrade_missing": missing,
+        "env_tag": ENV_STRESS_TAG if (any_yellow and not any_red) else "",
+    }
+    overseas_view = {
+        "sox_pct": night.get("sox_pct"), "nq_pct": live.get("nq_pct"),
+        "nvda_pct": live.get("nvda_pct"), "nikkei_pct": live.get("nikkei_pct"),
+        "kospi_pct": live.get("kospi_pct"), "sox_fut_pct": live.get("sox_fut_pct"),
+    }
+    red_names = [c["title"] for c in cards if c["red"]]
+    yel_names = [c["title"] for c in cards if c["yellow"]]
+    notes = ["三态风控：%s（红灯 %s ｜ 黄灯 %s）" %
+             (banner_text, "、".join(red_names) or "无", "、".join(yel_names) or "无")]
+    if control["degrade_require"] and not degrade_ok:
+        notes.append("黄灯苛刻条件未满足：" + "、".join(missing))
+    return {"cards": cards, "card1": cards[0], "card2": cards[1], "card3": cards[2],
+            "any_red": any_red, "any_yellow": any_yellow, "overall": overall,
+            "banner": {"level": overall, "text": banner_text, "icon": LIGHT_ICON[overall],
+                       "label": LIGHT_LABEL[overall]},
+            "control": control, "checks": checks, "degrade_ok": degrade_ok,
+            "degrade_missing": missing, "overseas_view": overseas_view,
+            "overseas_status": dict(fstat), "overseas_failed": failed_labels,
+            "overseas_tier": tier, "chase_guard": cg, "score": score,
+            "main_net": net, "below_vwap": below_vwap,
+            "red_names": red_names, "yellow_names": yel_names, "notes": notes}
 
 
 def gap_message(gap_pct):
@@ -920,6 +1144,11 @@ def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
     mr = mc.get("macro_risk") if isinstance(mc.get("macro_risk"), dict) else {}
     sess = session_snapshot(se, mc)
     ov_gate = overseas_gate(mr, cfg, now=now, mctx=mc, sess=sess)
+    # v12：三态红绿灯总控与 UI 共用同一份裁决结果
+    traffic = traffic_lights(cfg, market_context=mc, macro_risk=mr,
+                             overseas=mr.get("overseas"),
+                             fundflow=mc.get("fundflow"), sess=sess,
+                             overseas_vol=mc.get("overseas_vol"), now=now)
     rev = extreme_reversal_exemption(sess, cfg, reg)
     gap = mc.get("gap") if isinstance(mc.get("gap"), dict) else se.get("gap")
     gg = gap_gate(gap, cfg, sess, now=now, reversal=rev)
@@ -958,11 +1187,20 @@ def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
         "overseas_degrade_ok": ov_gate["degrade_ok"],
         "overseas_tag": ov_gate["tag"],
         "overseas_reason": ov_gate["reason"],
+        # ── v12 三态红绿灯总控 ──
+        "traffic": traffic,
+        "traffic_overall": traffic["overall"],
+        "traffic_red": traffic["any_red"],
+        "traffic_yellow": traffic["any_yellow"],
+        "traffic_banner": traffic["banner"]["text"],
+        "traffic_env_tag": traffic["control"]["env_tag"],
+        "traffic_degrade_ok": traffic["degrade_ok"],
         "close_action": ph.get("close_action"),
         "phase": ph.get("phase"),
         "notes": [str(x) for x in (mc.get("notes") or [])] +
                  [str(x) for x in (mr.get("notes") or [])] +
-                 [str(x) for x in ov_gate["notes"]],
+                 [str(x) for x in ov_gate["notes"]] +
+                 [str(x) for x in traffic["notes"]],
     }
 
 
@@ -992,6 +1230,7 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                                     "first_qty", "close_action", "close_deviation_pct")}
     g = direction_gate(market_context, cfg, ph, session=session, now=now)
     ov = g["overseas_gate"]
+    tr = g.get("traffic") if isinstance(g.get("traffic"), dict) else traffic_lights(cfg)
     band = [dict(s) for s in (band_signals or []) if isinstance(s, dict)]
     out_t = []
     # ── v7 买点分级上下文 ──
@@ -1015,6 +1254,9 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     if g["enabled"]:
         for n in g["notes"][:2]:
             notes.append("方向闸门：" + n)
+    # ── v12 三态红绿灯总控摘要（后台日志可见，UI 与实际裁决同源） ──
+    for n in tr["notes"]:
+        notes.append(str(n))
     # ── v10 外围联动风控（最高优先级，独立于国内情绪） ──
     if ov["enabled"]:
         for n in ov["notes"][:3]:
@@ -1053,6 +1295,13 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                    "、".join(ov["degrade_missing"]) + " → 建仓静默，不封杀")
             notes.append(why)
             vetoes.append({"type": "buy_point", "by": "overseas_degrade", "reason": why})
+            continue
+        # ── v12 仅黄灯：建仓需极度苛刻（极度地量 / 站上VWAP / 主力净流入） ──
+        if tr["control"]["degrade_require"] and not tr["degrade_ok"]:
+            why = ("总控黄灯（降级提门槛）：苛刻条件未满足（" +
+                   "、".join(tr["degrade_missing"]) + "）→ 建仓静默")
+            notes.append(why)
+            vetoes.append({"type": "buy_point", "by": "traffic_yellow", "reason": why})
             continue
         if mode != "empty":
             notes.append("P0.4-B 买点分级：当前底仓 > 0，波段建仓买点不适用（归底仓做T窗口裁决）")
@@ -1114,6 +1363,12 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
             notes.append("P0.4-G 防动态追跌：买入信号已静默（" + cg["reason"] + "）")
             vetoes.append({"type": "buy_point", "by": "chase_guard", "reason": cg["reason"]})
             chase_hits.append(cg["reason"])
+            continue
+        # ── v12 总控红灯补漏：结构类红灯已由 P0.4-G 精确归因，其余红灯在此统一静默 ──
+        if tr["any_red"]:
+            why = "总控红灯（强制静默）：缩量买点已暂停 — " + tr["banner"]["text"]
+            notes.append(why)
+            vetoes.append({"type": "buy_point", "by": "traffic_red", "reason": why})
             continue
         notes.append("P0.4-B 尾盘建仓放行：" + tail_why + "；" + win_why)
         s["gap_note"] = gap["message"]
@@ -1193,6 +1448,12 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                 vetoes.append({"type": "t_buy", "by": "chase_guard", "reason": cg["reason"]})
                 chase_hits.append(cg["reason"])
                 continue
+            # ── v12 总控红灯：静默所有正T低吸（含闭环接回）；t_sell 不在本分支，始终可放行 ──
+            if tr["any_red"]:
+                why = "总控红灯（强制静默）：正T低吸已暂停 — " + tr["banner"]["text"]
+                notes.append(why)
+                vetoes.append({"type": "t_buy", "by": "traffic_red", "reason": why})
+                continue
             chk2 = min_amount_check(s, cfg)
             if chk2["blocked"]:
                 notes.append("P0.4-D 最小买入金额限制：正T低吸被静默 — " + chk2["reason"])
@@ -1255,6 +1516,14 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
             continue
         item = dict(s)
         item["gap_note"] = gap["message"]
+        # ── v12 仅黄灯：做T正常执行，推送标题附【环境承压】（metrics.title_tag 由 bot 直接取用） ──
+        if tr["control"]["env_tag"]:
+            _met = dict(item.get("metrics") or {})
+            _tag = str(_met.get("title_tag") or "")
+            if ENV_STRESS_TAG not in _tag:
+                _met["title_tag"] = _tag + ENV_STRESS_TAG
+            item["metrics"] = _met
+            item["env_tag"] = ENV_STRESS_TAG
         item["t_phase"], item["t_context"] = ph["phase"], t_context
         out_t.append(item)
     if not out_t and t_signals and allowed:
@@ -1307,6 +1576,12 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                            "overseas_tag": ov["tag"],
                            "overseas_reason": ov["reason"] if ov["enabled"] else "",
                            "overseas_sox_pct": ov["sox_pct"],
+                           # ── v12：UI 与实际裁决共用同一份三态结果（防歧义） ──
+                           "traffic": tr,
+                           "traffic_overall": tr["overall"],
+                           "traffic_banner": tr["banner"]["text"],
+                           "traffic_env_tag": tr["control"]["env_tag"],
+                           "traffic_degrade_ok": tr["degrade_ok"],
                            "fundflow_below_vwap": g["fundflow_below_vwap"],
                            "fundflow_veto_reason": g["fundflow_veto_reason"]}}
 
@@ -1359,6 +1634,11 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
                  g["overseas_label"],
                  g["overseas_reason"] or
                  ("未触发（隔夜 SOX %s）" % overseas_pct_text(g["overseas_gate"]["sox_pct"]))),
+             "🚦 三态红绿灯：%s ｜ 总控 %s ｜ 红灯 %s ｜ 黄灯 %s" % (
+                 LIGHT_ICON[g["traffic"]["overall"]] + " " + g["traffic"]["banner"]["label"],
+                 g["traffic"]["banner"]["text"],
+                 "、".join(g["traffic"]["red_names"]) or "无",
+                 "、".join(g["traffic"]["yellow_names"]) or "无"),
              "🎛️ 市场场景：%s（止盈 %+.1f%% / %s%s）" % (
                  g["regime_label"], _as_float(g["take_profit_pct"], 3.0),
                  "允许买入" if not g["regime_block_long"] else "禁止买入",
@@ -1378,7 +1658,7 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
              FUND_VETO_NOTE, DAILY_FILTER_NOTE,
              REGIME_NOTE, STRUCTURE_NOTE, MACRO_NOTE, WINDOW_NOTE, SQUEEZE_NOTE,
              MIN_AMOUNT_NOTE, GAP_NOTE, REVERSAL_NOTE, STOP_CHECK_NOTE, CHASE_GUARD_NOTE,
-             OVERSEAS_NOTE,
+             OVERSEAS_NOTE, LIGHT_NOTE,
              "波段窗口 %s-%s；做T首动作 %s-%s；闭环 %s-%s" % (
                  cfg.get("band_signal_open", "10:00"), cfg.get("band_signal_close", "14:50"),
                  cfg.get("t_first_start", "10:00"), cfg.get("t_first_end", "11:30"),

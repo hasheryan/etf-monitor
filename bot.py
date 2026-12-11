@@ -1121,16 +1121,144 @@ def _push_source_alert(cfg, store, info):
 # ══════════════════════════════════════════════════════════════════
 # 四、辅助信息（后台仍计算：微信文案用，前端 05 面板已隐藏）
 # ══════════════════════════════════════════════════════════════════
-def _sina_quote(symbols):
-    """新浪 hq.sinajs.cn 批量外围行情（gbk），返回 {symbol: [字段...]}；失败返回 {}。
+# ══════════════════════════════════════════════════════════════════
+# 四-A / 外围行情底层（v12.1 datasource 层重写）
+#   · 只走新浪 / 腾讯原生行情接口，抛弃 akshare 聚合接口
+#   · 实测代码校准（2026-12-11 北京时间盘中）：
+#       日经225 现货   b_NKY / znb_NKY     57564.56  -3.76%
+#       KOSPI  现货    b_KOSPI / znb_KOSPI 5064.32  -5.36%
+#       纳指期指       hf_NQ（纳斯达克指数期货，昨结算在 [7]）
+#       费半现货指数   gb_$sox / gb_sox（费交所半导体股指数）
+#       英伟达夜盘     gb_nvda / 腾讯 usNVDA
+#     int_nikkei 返回的是过时口径（44946.64 / -0.90%），gb_kospi 无数据；
+#     gb_soxx 是「半导体板块 ETF」—— 严禁当作指数或期货使用。
+#   · Sanity Check：空 / 0 / |涨跌幅|>15% / 格式不符 / 价量不自洽 → 获取失败
+#   · 新浪失败或自检未通过 → 自动切腾讯接口重试；全失败 → failed 静默降级
+#   · 旧 _gb_pct 曾把 [22]（实为价格 124.4400）当盘后涨跌幅复合，
+#     会算出 +112% 这类极端错误值，本次一并废弃。
+# ══════════════════════════════════════════════════════════════════
+OV_SINA_URL = "https://hq.sinajs.cn/list="
+OV_TENCENT_URL = "https://qt.gtimg.cn/q="
+OV_SINA_HEADERS = {"Referer": "https://finance.sina.com.cn/"}
+OV_TENCENT_HEADERS = {"Referer": "https://gu.qq.com/"}
+OV_MAX_ABS_PCT = 15.0
+# 抓到 ETF / 杠杆 / 反向等衍生品一律拒绝，绝不冒充现货指数涨跌幅
+OV_FORBIDDEN_WORDS = ("ETF", "etf", "基金", "做多", "做空", "倍做", "反向", "杠杆", "ADR")
+# 指标 -> 新浪代码候选 / 解析类型 / 腾讯代码候选 / 名称校验关键词
+OV_INDEX_SPECS = {
+    "nikkei_pct": {"label": "日经225", "sina": ["b_NKY", "znb_NKY"], "kind": "idx",
+                   "tencent": ["jpN225"], "name": ("日经",)},
+    "kospi_pct": {"label": "韩国KOSPI", "sina": ["b_KOSPI", "znb_KOSPI"], "kind": "idx",
+                  "tencent": ["krKOSPI"], "name": ("KOSPI", "韩国", "首尔")},
+    "nq_pct": {"label": "纳指期指", "sina": ["hf_NQ"], "kind": "hf",
+               "tencent": [], "name": ("纳斯达克",)},
+    "sox_pct": {"label": "隔夜SOX", "sina": ["gb_$sox", "gb_sox"], "kind": "gb",
+                "tencent": [], "name": ("半导体",)},
+    "sox_fut_pct": {"label": "费半期指", "sina": [], "tencent": [], "kind": "gb",
+                    "name": ("半导体",)},
+    "ndx_pct": {"label": "纳斯达克100", "sina": ["gb_$ndx"], "kind": "gb",
+                "tencent": [], "name": ("纳斯达克",)},
+    "nvda_pct": {"label": "英伟达", "sina": ["gb_nvda"], "kind": "gb",
+                 "tencent": ["usNVDA"], "name": ("英伟达",)},
+}
 
-    实测可用代码：gb_$sox（费半现货常规收盘）、gb_soxx（半导体 ETF，
-    作费半期指代理）、gb_nvda、gb_$ndx、hf_NQ（纳指期指）、
-    int_nikkei（日经225）、b_KOSPI（韩国 KOSPI）。int_sox 已失效。
-    """
+
+def ov_sanity_pct(v):
+    """涨跌幅合理性自检：返回 (ok, pct, why)。空/0/>15%/格式不符一律判获取失败。"""
+    if v is None or v == "":
+        return False, None, "涨跌幅为空"
     try:
-        txt = _get("https://hq.sinajs.cn/list=" + ",".join(symbols),
-                   headers={"Referer": "https://finance.sina.com.cn"},
+        x = float(v)
+    except Exception:
+        return False, None, "涨跌幅格式不符"
+    if x != x or abs(x) < 1e-9:
+        return False, None, "涨跌幅为 0"
+    if abs(x) > OV_MAX_ABS_PCT:
+        return False, None, "涨跌幅绝对值 > %.0f%%（极端异常）" % OV_MAX_ABS_PCT
+    return True, round(x, 3), ""
+
+
+def _ov_consistent(price, chg, pct):
+    """价 / 涨跌额 / 涨跌幅三者自洽校验（防抓错标的或字段错位）。"""
+    base = price - chg
+    if price <= 0 or base <= 0:
+        return False
+    implied = chg / base * 100.0
+    return abs(implied - pct) <= 0.15
+
+
+def _ov_name_ok(name, keys):
+    n = str(name or "")
+    if any(w in n for w in OV_FORBIDDEN_WORDS):
+        return False
+    return (not keys) or any(k in n for k in keys)
+
+
+def _ov_parse_sina(f, kind, keys):
+    """解析新浪原生字段 → (pct|None, why)。"""
+    if not isinstance(f, (list, tuple)) or len(f) < 4:
+        return None, "返回格式不符（字段不足）"
+    name = str(f[0] or "")
+    # hf_ 外盘期货的 [0] 是现价（数字），标的名称在末尾字段，留到 hf 分支单独校验
+    if kind != "hf" and not _ov_name_ok(name, keys):
+        return None, "标的类型不符或为 ETF/衍生品（%s）" % name[:24]
+    try:
+        if kind == "idx":       # b_ / znb_：名称,现价,涨跌额,涨跌幅,...
+            if len(f) < 4:
+                return None, "现货指数字段不足"
+            price, chg, pct = float(f[1]), float(f[2]), float(f[3])
+        elif kind == "gb":      # gb_：名称,现价,涨跌幅,时间,涨跌额,...
+            if len(f) < 5:
+                return None, "美股/指数 gb_ 字段不足"
+            price, pct, chg = float(f[1]), float(f[2]), float(f[4])
+        elif kind == "hf":      # hf_：现价,,买,卖,高,低,时间,昨结算,今开,...,名称
+            if len(f) < 9:
+                return None, "外盘期货字段不足"
+            cur, prev = float(f[0]), float(f[7])
+            if cur <= 0 or prev <= 0:
+                return None, "期货现价/昨结算无效"
+            pct = (cur / prev - 1) * 100.0
+            tail = " ".join(str(x) for x in f[10:])
+            if "期货" not in tail:
+                return None, "非期货标的（名称校验未通过）"
+            if keys and not any(k in tail for k in keys):
+                return None, "期货标的名称不符（%s）" % tail[:24]
+            if any(w in tail for w in OV_FORBIDDEN_WORDS):
+                return None, "抓到衍生品替代，拒绝采用"
+            ok, val, why = ov_sanity_pct(pct)
+            return (val, "") if ok else (None, why)
+        else:
+            return None, "未知解析类型"
+        if not _ov_consistent(price, chg, pct):
+            return None, "价格/涨跌额/涨跌幅不自洽"
+        ok, val, why = ov_sanity_pct(pct)
+        return (val, "") if ok else (None, why)
+    except (ValueError, TypeError, IndexError) as e:
+        return None, "返回格式不符（%s）" % str(e)[:40]
+
+
+def _ov_parse_tencent(f, keys):
+    """解析腾讯 qt.gtimg.cn 字段（~ 分隔）→ (pct|None, why)。"""
+    if not isinstance(f, (list, tuple)) or len(f) < 33:
+        return None, "腾讯返回格式不符"
+    if not _ov_name_ok(f[1], keys):
+        return None, "腾讯标的类型不符或为 ETF/衍生品（%s）" % str(f[1])[:24]
+    try:
+        price, chg, pct = float(f[3]), float(f[31]), float(f[32])
+        if not _ov_consistent(price, chg, pct):
+            return None, "腾讯价格/涨跌额/涨跌幅不自洽"
+        ok, val, why = ov_sanity_pct(pct)
+        return (val, "") if ok else (None, why)
+    except (ValueError, TypeError, IndexError) as e:
+        return None, "腾讯返回格式不符（%s）" % str(e)[:40]
+
+
+def _sina_quote(symbols):
+    """新浪批量外围行情（gbk）→ {symbol: [字段...]}；接口异常返回 {}。"""
+    if not symbols:
+        return {}
+    try:
+        txt = _get(OV_SINA_URL + ",".join(symbols), headers=OV_SINA_HEADERS,
                    encoding="gbk", timeout=5) or ""
         out = {}
         for line in txt.splitlines():
@@ -1143,41 +1271,87 @@ def _sina_quote(symbols):
         return {}
 
 
-def _gb_pct(f):
-    """新浪 gb_ 系列：常规收盘涨跌幅 [2] 复合盘后/夜盘涨跌幅 [22] → 综合涨跌幅。"""
-    if not f or len(f) < 3:
-        return None
+def _ov_tencent_quote(codes):
+    """腾讯批量行情（gbk）→ {code: [字段...]}；接口异常或无对应标的返回 {}。"""
+    if not codes:
+        return {}
     try:
-        pct = float(f[2])
-        after = 0.0
-        if len(f) > 22:
-            try:
-                after = float(f[22])
-            except Exception:
-                after = 0.0
-        return round(((1 + pct / 100.0) * (1 + after / 100.0) - 1) * 100, 3)
-    except Exception:
-        return None
+        txt = _get(OV_TENCENT_URL + ",".join(codes), headers=OV_TENCENT_HEADERS,
+                   encoding="gbk", timeout=5) or ""
+        out = {}
+        for line in txt.splitlines():
+            m = re.search(r'v_([^=]+)="([^"]*)"', line)
+            if m and m.group(2).strip() and "none_match" not in m.group(2):
+                out[m.group(1).strip()] = m.group(2).split("~")
+        return out
+    except Exception as e:
+        LOG.warning("腾讯外围行情异常：%s", str(e)[:120])
+        return {}
+
+
+def ov_collect(keys):
+    """按 OV_INDEX_SPECS 取数：新浪优先 → 自检不过自动切腾讯 → 全失败标 failed。
+
+    返回 (pcts, status, sources, reasons)；pcts[key] 为 None 表示该指标获取失败，
+    调用方必须按 status 静默降级，绝不允许回退到旧缓存或错误数值。
+    """
+    keys = [k for k in keys if k in OV_INDEX_SPECS]
+    sina_syms = sorted({s for k in keys for s in OV_INDEX_SPECS[k]["sina"]})
+    tq = _sina_quote(sina_syms)
+    pcts, status, sources, reasons = {}, {}, {}, {}
+    pending = []
+    for k in keys:
+        sp = OV_INDEX_SPECS[k]
+        why = []
+        got = False
+        for sym in sp["sina"]:
+            v, w = _ov_parse_sina(tq.get(sym), sp["kind"], sp["name"])
+            if v is not None:
+                pcts[k], status[k], sources[k], reasons[k] = v, "ok", "sina:" + sym, ""
+                got = True
+                break
+            why.append("%s %s" % (sym, w))
+        if not got:
+            pcts[k], status[k], sources[k], reasons[k] = None, "pending", "", "；".join(why) or "新浪无原生代码"
+            pending.append(k)
+    tcodes = sorted({c for k in pending for c in OV_INDEX_SPECS[k]["tencent"]})
+    if tcodes:
+        tq2 = _ov_tencent_quote(tcodes)
+        for k in pending:
+            sp = OV_INDEX_SPECS[k]
+            why = [reasons[k]]
+            got = False
+            for code in sp["tencent"]:
+                v, w = _ov_parse_tencent(tq2.get(code), sp["name"])
+                if v is not None:
+                    pcts[k], status[k], sources[k], reasons[k] = v, "ok", "tencent:" + code, ""
+                    got = True
+                    break
+                why.append("%s %s" % (code, w))
+            if not got:
+                status[k] = "failed"
+                pcts[k] = None
+                reasons[k] = "；".join(x for x in why if x)[:220]
+    for k in pending:
+        if status[k] == "pending":
+            status[k], pcts[k] = "failed", None
+    return pcts, status, sources, reasons
+
+
+# ── 兼容旧调用（_sox / fetch_aux），内部统一走新的自检链路 ──
+def _gb_pct(f):
+    v, _ = _ov_parse_sina(f, "gb", ())
+    return v
 
 
 def _hf_pct(f):
-    """新浪 hf_ 外盘期货：(当前价 [0] / 昨结算 [7] - 1) × 100。"""
-    if not f or len(f) < 9:
-        return None
-    cur, prev = safe_float(f[0]), safe_float(f[7]) or safe_float(f[8])
-    if cur > 0 and prev > 0:
-        return round((cur / prev - 1) * 100, 3)
-    return None
+    v, _ = _ov_parse_sina(f, "hf", ("纳斯达克",))
+    return v
 
 
 def _index_pct(f):
-    """新浪 int_ / b_ 全球指数：涨跌幅位于 [3]。"""
-    if not f or len(f) < 4:
-        return None
-    try:
-        return round(float(f[3]), 3)
-    except Exception:
-        return None
+    v, _ = _ov_parse_sina(f, "idx", ())
+    return v
 
 
 def _sox(cfg):
@@ -1279,67 +1453,50 @@ OVERSEAS_HIGH_KEY = "overseas_high_lock"
 OVERSEAS_HIGH_TYPE = "overseas_high_notice"
 
 
+OV_CORE_KEYS = ("nikkei_pct", "kospi_pct", "nq_pct", "nvda_pct", "ndx_pct")
+
+
 def fetch_overseas_night(cfg, now=None):
-    """隔夜 SOX 常规收盘涨跌幅（新浪 gb_$sox → SOXX 代理 → akshare 日线）。"""
+    """隔夜 SOX 常规收盘涨跌幅：新浪原生 gb_$sox / gb_sox（费交所半导体股指数）。
+
+    已废弃 akshare 聚合接口与 SOXX ETF 代理；自检不过 → 腾讯重试 → failed（sox_pct=None）。
+    """
     now = now or now_cn()
-    sox, src = None, ""
-    sym = str(cfg.get("sox_symbol") or "gb_$sox").strip()
-    q = _sina_quote([sym, "gb_sox", "gb_soxx"])
-    f = q.get(sym) or q.get("gb_sox")
-    v = _gb_pct(f)
-    if v is not None:
-        sox, src = v, "sina:" + sym
-    else:
-        v2 = _gb_pct(q.get("gb_soxx"))
-        if v2 is not None:
-            sox, src = v2, "sina:gb_soxx(ETF代理)"
-    if sox is None and ak is not None:
-        for name in ("index_us_daily_sina", "index_us_stock_sina"):
-            fn = getattr(ak, name, None)
-            if fn is None:
-                continue
-            try:
-                rows = _df_rows(fn(symbol=".SOX"), 5)
-                a = safe_float(rows[-1].get("close")) if rows else 0.0
-                b = safe_float(rows[-2].get("close")) if len(rows) >= 2 else 0.0
-                if a and b:
-                    sox, src = round((a / b - 1) * 100, 3), "akshare:" + name
-                    break
-            except Exception:
-                pass
-    return {"sox_pct": sox, "sox_source": src or "unavailable",
-            "sox_at": str((f or ["", "", "", ""])[3] if f else "")[:19],
+    pcts, status, sources, reasons = ov_collect(["sox_pct"])
+    sox = pcts.get("sox_pct")
+    return {"sox_pct": sox,
+            "sox_source": sources.get("sox_pct") or "unavailable",
+            "sox_at": iso_cn(now),
+            "status": status.get("sox_pct", "failed"),
+            "reason": reasons.get("sox_pct", ""),
             "date": rules.today_key(now), "at": iso_cn(now), "at_ts": now.timestamp(),
             "available": sox is not None}
 
 
 def fetch_overseas_live(cfg, now=None):
-    """盘中实时外围水温：亚洲（日经/KOSPI）+ 美股夜盘（纳指期指/费半/英伟达）。"""
+    """盘中实时外围水温：现货指数 + 真实期货/个股代码，逐项 Sanity Check。
+
+    日经225=b_NKY/znb_NKY、KOSPI=b_KOSPI/znb_KOSPI、纳指期指=hf_NQ、
+    英伟达=gb_nvda（腾讯 usNVDA 兜底）。任何一项失败 → 该项 None + failed，
+    绝不回填旧缓存或错误数值；费半期指无真实免费原生源，标 unsupported 静默降级。
+    """
     now = now or now_cn()
-    q = _sina_quote(["int_nikkei", "b_KOSPI", "hf_NQ", "gb_soxx",
-                     "gb_$sox", "gb_nvda", "gb_$ndx"])
-    live = {
-        "nikkei_pct": _index_pct(q.get("int_nikkei")),
-        "kospi_pct": _index_pct(q.get("b_KOSPI")),
-        "nq_pct": _hf_pct(q.get("hf_NQ")),
-        "sox_fut_pct": _gb_pct(q.get("gb_soxx")) if _gb_pct(q.get("gb_soxx")) is not None
-                       else _gb_pct(q.get("gb_$sox")),
-        "nvda_pct": _gb_pct(q.get("gb_nvda")),
-        "ndx_pct": _gb_pct(q.get("gb_$ndx")),
-        # 日韩核心半导体个股：新浪无稳定免费源，留空（UI 显示 —），以 KOSPI 为亚洲代理
-        "hynix_pct": None,
+    pcts, status, sources, reasons = ov_collect(list(OV_CORE_KEYS))
+    live = {k: pcts.get(k) for k in OV_CORE_KEYS}
+    live.update({
+        "sox_fut_pct": None,          # 无真实费半期指免费源，不用 ETF 冒充
+        "hynix_pct": None,            # 日韩核心半导体个股无稳定免费源
         "tokyo_electron_pct": None,
-    }
-    sources = {k: "sina" for k, v in live.items() if v is not None}
-    if live["sox_fut_pct"] is not None:
-        sources["sox_fut_pct"] = "sina:gb_soxx(费半期指代理)"
-    if live["kospi_pct"] is not None and live["hynix_pct"] is None:
-        sources["hynix_pct"] = "KOSPI代理(个股源不可用)"
-    live["sources"] = sources
-    live["at"] = iso_cn(now)
-    live["at_ts"] = now.timestamp()
+        "fetch_status": dict(status),
+        "sources": dict(sources),
+        "reasons": dict(reasons),
+        "at": iso_cn(now), "at_ts": now.timestamp(),
+    })
+    live["sources"]["sox_fut_pct"] = "unsupported:无费半期指原生免费源"
+    live["fetch_status"]["sox_fut_pct"] = "unsupported"
+    live["sources"]["hynix_pct"] = "KOSPI代理(个股源不可用)"
     live["available"] = any(live[k] is not None for k in
-                            ("nikkei_pct", "kospi_pct", "nq_pct", "sox_fut_pct", "nvda_pct"))
+                            ("nikkei_pct", "kospi_pct", "nq_pct", "nvda_pct"))
     return live
 
 
@@ -1372,18 +1529,35 @@ def fetch_overseas(cfg, store=None, now=None, force=False, force_night=False):
             night = fetch_overseas_night(cfg, now)
         except Exception as e:
             LOG.warning("隔夜 SOX 抓取异常：%s", str(e)[:120])
-            night = dict(night, available=False, at_ts=now.timestamp())
+            # 绝不复用旧缓存 / 错误数值
+            night = {"sox_pct": None, "sox_source": "unavailable", "status": "failed",
+                     "reason": "抓取异常", "date": today, "at": iso_cn(now),
+                     "at_ts": now.timestamp(), "available": False}
     if need_live:
         try:
             live = fetch_overseas_live(cfg, now)
         except Exception as e:
             LOG.warning("外围实时抓取异常：%s", str(e)[:120])
-            live = dict(live, available=False, at_ts=now.timestamp())
+            live = {k: None for k in OV_CORE_KEYS}
+            live.update({"sox_fut_pct": None, "hynix_pct": None,
+                         "tokyo_electron_pct": None,
+                         "fetch_status": {k: "failed" for k in OV_CORE_KEYS},
+                         "sources": {}, "reasons": {}, "at": iso_cn(now),
+                         "at_ts": now.timestamp(), "available": False})
+    # 统一 fetch_status：UI 灰字与规则层防守共用，failed 项不允许显示旧值
+    fetch_status = {}
+    lfs = live.get("fetch_status") if isinstance(live.get("fetch_status"), dict) else {}
+    for k in OV_CORE_KEYS:
+        fetch_status[k] = str(lfs.get(k) or "failed")
+    fetch_status["sox_pct"] = str(night.get("status") or "failed")
+    fetch_status["sox_fut_pct"] = str(lfs.get("sox_fut_pct") or "unsupported")
     out = {"enabled": int(safe_float(cfg.get("overseas_enabled"), 1)) == 1,
            "night": night, "live": live, "date": today,
+           "fetch_status": fetch_status,
            "at": iso_cn(now), "at_ts": now.timestamp(),
-           "note": ("数据源：新浪 hq.sinajs.cn 免费行情；akshare 作 SOX 日线兜底。"
-                    "任一指标不可用时跳过该项判定，绝不误杀。")}
+           "note": ("原生接口：新浪 hq.sinajs.cn（b_NKY/b_KOSPI/hf_NQ/gb_$sox/gb_nvda）"
+                    "→ 腾讯 qt.gtimg.cn 兜底；空/0/>15%/格式不符一律判获取失败并静默降级，"
+                    "绝不显示错误缓存或错误数值。")}
     if need_night or need_live:
         try:
             store.set(OVERSEAS_KEY, out)

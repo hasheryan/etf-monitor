@@ -115,6 +115,48 @@ div[data-testid="stTabs"] button{font-size:13px!important;font-weight:550!import
 .regime{flex-wrap:wrap;gap:10px}.regime .ritem{flex:1 1 42%}
 .stat{min-height:92px;padding:13px}.stat .value{font-size:21px}
 .pnl .value{font-size:31px}.main .block-container{padding:12px 12px 48px}.brand h1{font-size:19px}}
+/* ── v12 三大红绿灯卡片 / 总控横幅 / 外围数据看板（01 行情看板） ── */
+.lights{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:18px 0 12px}
+.light-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+padding:16px 18px;box-shadow:0 6px 22px rgba(0,0,0,.28);display:flex;flex-direction:column;
+gap:9px;min-height:136px}
+.light-card.red{background:linear-gradient(150deg,rgba(255,92,92,.17),var(--panel) 64%);
+border-color:rgba(255,92,92,.5);box-shadow:0 6px 24px rgba(255,92,92,.10)}
+.light-card.yellow{background:linear-gradient(150deg,rgba(255,201,77,.16),var(--panel) 64%);
+border-color:rgba(255,201,77,.45);box-shadow:0 6px 24px rgba(255,201,77,.08)}
+.light-card.green{background:linear-gradient(150deg,rgba(34,197,139,.14),var(--panel) 64%);
+border-color:rgba(34,197,139,.4)}
+.lc-head{display:flex;align-items:center;gap:9px}
+.lc-ico{font-size:17px;line-height:1;flex:0 0 auto}
+.lc-title{font-size:14px;font-weight:650;letter-spacing:.3px}
+.lc-badge{margin-left:auto;font-size:11px;font-weight:600;padding:4px 10px;
+border-radius:999px;white-space:nowrap}
+.light-card.red .lc-badge{background:rgba(255,92,92,.2);color:#FF8A8A}
+.light-card.yellow .lc-badge{background:rgba(255,201,77,.18);color:#FFD77A}
+.light-card.green .lc-badge{background:rgba(34,197,139,.18);color:#4BDCAA}
+.lc-reason{font-size:12px;line-height:1.6;color:var(--txt)}
+.lc-lines{font-size:11px;color:var(--muted);line-height:1.75;border-top:1px solid var(--line);
+padding-top:8px;margin-top:auto}
+.lc-lines span{color:inherit}
+.master-banner{border-radius:14px;padding:18px 22px;margin:6px 0 14px;text-align:center;
+font-size:20px;font-weight:700;letter-spacing:.6px;color:#FFFFFF!important;
+box-shadow:0 6px 24px rgba(0,0,0,.30)}
+.master-banner *{color:#FFFFFF!important}
+.master-banner.red{background:linear-gradient(90deg,#C23A32,#8E2622);border:1px solid rgba(255,92,92,.6)}
+.master-banner.yellow{background:linear-gradient(90deg,#B9871F,#876018);border:1px solid rgba(255,201,77,.55)}
+.master-banner.green{background:linear-gradient(90deg,#158A5E,#0E6042);border:1px solid rgba(34,197,139,.55)}
+.ovboard{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 20px;padding:4px 2px 8px;
+font-size:13px;color:var(--muted);line-height:2}
+.ovboard .ov-item{white-space:nowrap}
+.ovboard .ov-num{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums;
+letter-spacing:.2px;margin-left:2px}
+.ovboard .ov-num.up{color:var(--red)!important}
+.ovboard .ov-num.down{color:var(--green)!important}
+.ovboard .ov-num.flat{color:var(--muted)!important}
+.ovboard .ov-fail{color:var(--muted);font-size:13px;font-weight:500;letter-spacing:.2px}
+@media (max-width:820px){.lights{grid-template-columns:1fr;gap:10px}
+.light-card{min-height:0;padding:14px}.master-banner{font-size:17px;padding:15px 14px}
+.ovboard{gap:2px 14px}.ovboard .ov-num{font-size:18px}}
 </style>"""
 st.markdown(CSS, unsafe_allow_html=True)
 
@@ -616,170 +658,218 @@ st.markdown('<div class="levels"><div class="level"><div class="k">距止盈线 
                sl, sl_price or 0, ("尚有 " + fp(to_sl)) if to_sl is not None else "未录入成本"),
             unsafe_allow_html=True)
 
-# ── 方向闸门状态条（资金流否决器 + 日线方向，紧凑一行，不新增大面板） ──
-ff = ff if isinstance(ff, dict) else {}
-_main_net = bot._num(ff.get("main_net"))
-if not ff.get("available") or _main_net is None:
-    fund_txt = "资金流不可用 · " + ("按配置强制静默" if mctx.get("fundflow_veto") else "按配置放行")
-    fund_cls = "flat"
-else:
-    _thr = bot.safe_float(cfg.get("fundflow_veto_outflow"), 150000000.0)
-    fund_txt = "主力净流入 %s%s 元 · %s · 否决线 流出>%s 且破VWAP(%.4f) · %s" % (
-        "+" if _main_net > 0 else "", fm(_main_net),
-        str(ff.get("scope") or "东方财富"), fm(_thr), vwap,
-        "⛔ 双条件成立，否决买点" if mctx.get("fundflow_veto") else
-        ("价格强硬站上 VWAP，放行" if _main_net < -_thr else "未达否决线，放行"))
-    fund_cls = "up" if _main_net > 0 else "down"
-if mctx.get("prev_avg"):
-    daily_txt = "昨均价 %.4f / 现价 %s · %s · 资金%s" % (
-        mctx["prev_avg"], ("%.4f" % price) if price else "—",
-        "已跌破" if mctx.get("below_prev_vwap") else "未跌破",
-        "偏空" if mctx.get("daily_fund_bearish") else "偏多")
-else:
-    daily_txt = "昨日均价不可得 · 方向过滤跳过"
-daily_cls = "down" if mctx.get("daily_down") else "up"
-gate_ok = not (mctx.get("fundflow_veto") or mctx.get("daily_block_long")
-               or (reg.get("allow_buy") is False and not ex.get("enabled")))
-gate_txt = "✅ 买点 / 低吸放行" if gate_ok else "⛔ 买点 / 低吸强制静默"
-st.markdown('<div class="gate">'
-            '<div class="g-item"><span class="g-k">🛡️ 资金流否决器（东方财富）</span>'
-            '<span class="g-v %s">%s</span></div>'
-            '<div class="g-item"><span class="g-k">📉 日线方向过滤</span>'
-            '<span class="g-v %s">%s</span></div>'
-            '<div class="g-verdict %s">%s</div></div>'
-            % (fund_cls, esc(fund_txt), daily_cls, esc(daily_txt),
-               "ok" if gate_ok else "bad", esc(gate_txt)), unsafe_allow_html=True)
+# ══════════════════════════════════════════════════════════════════════════
+# v12 / 01 行情看板极简重构：三大红绿灯卡片 + 总控横幅 + 外围数据看板
+# 与 apply_rules 共用同一份 rules.traffic_lights 裁决结果，杜绝「显示绿灯却静默」。
+# ══════════════════════════════════════════════════════════════════════════
+_tr = ruled["market_context"].get("traffic")
+if not isinstance(_tr, dict):
+    _tr = rules.traffic_lights(cfg, market_context=mctx, macro_risk=macro, overseas=ov,
+                               fundflow=ff, overseas_vol=ovvol,
+                               sess=rules.session_snapshot({"snap": snap, "minutes": minutes}, mctx))
+_lc = '<div class="lights">'
+for _c in _tr["cards"]:
+    _lc += ('<div class="light-card %s"><div class="lc-head"><span class="lc-ico">%s</span>'
+            '<span class="lc-title">%s</span><span class="lc-badge">%s</span></div>'
+            '<div class="lc-reason">%s</div><div class="lc-lines">%s</div></div>'
+            % (_c["level"], _c["icon"], esc(_c["title"]), esc(_c["label"]),
+               esc(_c["reason"]), "<br>".join(esc(x) for x in _c["lines"])))
+_lc += '</div>'
+st.markdown(_lc, unsafe_allow_html=True)
+st.markdown('<div class="master-banner %s">%s</div>'
+            % (_tr["overall"], esc(_tr["banner"]["text"])), unsafe_allow_html=True)
 
-# ── v8：最小买入金额（防手续费陷阱）静默提示，仅在因金额过小放弃交易时显示 ──
-if ruled["market_context"].get("min_amount_block"):
-    _warn(rules.MIN_AMOUNT_UI)
 
-# ── v9：结构防线最终校验（止损线 ≥ 现价）静默提示，仅在禁止接飞刀时显示 ──
-if ruled["market_context"].get("stop_check_block"):
-    _warn(rules.STOP_CHECK_UI)
+def _ov_num(v):
+    _t = rules.overseas_pct_text(v)
+    _cls = ("up" if isinstance(v, (int, float)) and float(v) > 0 else
+            "down" if isinstance(v, (int, float)) and float(v) < 0 else "flat")
+    return '<span class="ov-num %s">%s</span>' % (_cls, esc(_t))
 
-# ── v9.1：防动态追跌静默提示（现价贴着今日低点） ──
-if ruled["market_context"].get("chase_guard_block"):
-    _warn(rules.CHASE_GUARD_UI)
 
-# ── 宏观 + 外围分级联动风控状态条（v10：三行实时外围水温） ──
-_ms = sent_u if isinstance(sent_u, dict) else {}
-_md = daily_u if isinstance(daily_u, dict) else {}
-_op = rules.overseas_pct_text
-_on = ov.get("night") if isinstance(ov, dict) and isinstance(ov.get("night"), dict) else {}
-_ol = ov.get("live") if isinstance(ov, dict) and isinstance(ov.get("live"), dict) else {}
-_hl = state.get(bot.OVERSEAS_HIGH_KEY) or {}
-_hlocked = bool(isinstance(_hl, dict) and _hl.get("date") == today and _hl.get("triggered"))
-_tier = rules.overseas_tier(ov if isinstance(ov, dict) else {}, cfg, locked=_hlocked)
-_r1 = "🌍 隔夜底色：SOX 收盘 %s" % _op(_on.get("sox_pct"))
-_r2 = "🇺🇸 盘中实时：纳指期指 %s | 英伟达 %s" % (
-    _op(_ol.get("nq_pct")), _op(_ol.get("nvda_pct")))
-_r3 = "🇯🇵 亚洲联动：日经 %s | 韩国KOSPI %s" % (
-    _op(_ol.get("nikkei_pct")), _op(_ol.get("kospi_pct")))
-_lvl_cls = "down" if _tier["high"] else ("flat" if _tier["degrade"] else "up")
-_lvl_txt = (("⛔ " if _tier["high"] else "⚠️ " if _tier["degrade"] else "✅ ") +
-            _tier["label"] + "：" + _tier["reason"])
-_mv = macro.get("score")
-if isinstance(_mv, (int, float)):
-    _sent_txt = "AI 情绪 %+.2f（%s）· %d 条新闻%s · 扫描 %s" % (
-        bot.safe_float(_mv), esc(macro.get("engine") or "—"),
-        int(bot.safe_float(macro.get("news_count"))),
-        " · 含新闻联播" if macro.get("cctv") else "", esc(str(_ms.get("at") or "—")[-8:]))
-    _sent_cls = "down" if _mv < 0 else "up"
-else:
-    _sent_txt = "情绪评分暂不可用（%s）· 点上方「⚡ 立即巡检」生成（后台每 30 分钟自动扫描）" % esc(macro.get("engine") or "—")
-    _sent_cls = "flat"
-_daily_txt = "盘前日报 %s · 阈值 情绪 %+.2f / 当日跌幅 %+.1f%%" % (
-    esc(str(_md.get("at") or "未生成")[:16]),
-    bot.safe_float(cfg.get("sentiment_block_threshold"), -0.8),
-    bot.safe_float(cfg.get("market_crash_pct"), -5.0))
-if _tier["high"]:
-    _brake_cls, _gate_cls = "down", "bad"
-    _brake_txt = "⛔ 外围高危：今日全部买入信号已暂停"
-    _verdict = "⛔ 外围高危 · 今日买入信号已暂停"
-elif macro.get("brake"):
-    _brake_cls, _gate_cls = "down", "bad"
-    _brake_txt = "⛔ 刹车中：" + esc(macro.get("reason") or "重大利空/市场异常")
-    _verdict = "⛔ 今日静默全部买入"
-elif _tier["degrade"]:
-    _brake_cls, _gate_cls = "flat", "ok"
-    _brake_txt = "✅ 双刹车未触发"
-    _verdict = "⚠️ 外围降级 · 建仓需极度地量 + 站上VWAP + 主力净流入"
-else:
-    _brake_cls, _gate_cls = "up", "ok"
-    _brake_txt = "✅ 双刹车未触发"
-    _verdict = "✅ 买入信号按场景执行"
-_rows = [(_r1, "flat", "实时"), (_r2, "flat", "实时"), (_r3, "flat", "实时"),
-         (_lvl_txt, _lvl_cls, ""),
-         ("📰 宏观与新闻风控（akshare + 大模型情绪）", _sent_cls, _sent_txt),
-         ("📅 盘前宏观情绪日报 / 刹车阈值", _brake_cls,
-          esc(_brake_txt) + " ｜ " + _daily_txt)]
-_html = '<div class="gate">'
-for _k, _c, _v in _rows:
-    _html += ('<div class="g-item"><span class="g-k">%s</span>'
-              '<span class="g-v %s">%s</span></div>') % (esc(_k), _c, _v)
-_html += '<div class="g-verdict %s">%s</div></div>' % (_gate_cls, esc(_verdict))
-st.markdown(_html, unsafe_allow_html=True)
+_ovv = _tr["overseas_view"]
+_ovstatus = _tr.get("overseas_status") or {}
+_ovitems = [("🌍 隔夜SOX", "sox_pct"), ("🇺🇸 纳指期指", "nq_pct"),
+            ("🇺🇸 英伟达", "nvda_pct"), ("🇯🇵 日经", "nikkei_pct"),
+            ("🇰🇷 韩国KOSPI", "kospi_pct")]
 
-# ── 结构止损 + 以损定量状态条 ──
-_s, _p = sp["support"], sp["plan"]
-_pol = sp.get("policy") or {}
-_break_min = reg.get("break_buffer_min")
-_break_min = float(_break_min if _break_min is not None else (cfg.get("break_confirm_minutes", 10) or 10))
-if _s.get("valid"):
-    struct_left = ("今低 %s / 昨低 %s → 基准取%s %.4f · 绝对止损线 %.4f（-%d × %.4f）"
-                   " · 最终校验通过（止损线 < 现价 %.4f）") % (
-        esc(_s.get("today_low") or "—"), esc(_s.get("prev_low") or "—"),
-        esc(_s.get("basis_label") or "支撑基准"), bot.safe_float(_s.get("support")),
-        bot.safe_float(_s.get("abs_stop")),
-        int(bot.safe_float(_s.get("ticks"), 2)), bot.safe_float(_s.get("tick"), 0.001),
-        bot.safe_float(_s.get("price")))
-else:
-    struct_left = "结构防线不可得：" + esc(_s.get("reason") or "")
-if _p.get("valid"):
-    struct_mid = "%s(%.0f%%) · 建议买入 %s 元（%s 份整手）· 若破位最大亏损 %s 元 · 理论金额 %s 元" % (
-        str(_pol.get("label") or "半仓"), bot.safe_float(_pol.get("ratio"), 0.5) * 100,
-        fm(_p.get("suggest_amount")), format(int(bot.safe_float(_p.get("suggest_qty"))), ","),
-        fm(_p.get("actual_max_loss")), fm(_p.get("raw_amount")))
-else:
-    struct_mid = "以损定量不可用：" + esc(_p.get("reason") or "")
-_buf_txt = "下跌期零缓冲" if _break_min <= 0 else "%.0f 分钟确认" % _break_min
-if struct.get("active") and not struct.get("closed"):
-    _st_txt = "持仓中 · %s 建仓 · 破位计时 %s · %s%s" % (
-        esc(struct.get("buy_date") or "—"), esc(struct.get("break_since") or "未破位"), _buf_txt,
-        " · 🔒 防线已冻结" if struct.get("frozen") else "")
-    _st_cls = "bad" if struct.get("break_since") else "ok"
-else:
-    _st_txt, _st_cls = "暂无结构持仓 · " + _buf_txt, "ok"
-st.markdown('<div class="gate">'
-            '<div class="g-item"><span class="g-k">🧱 结构防线（今低破昨低用今低 / 撑住用昨低）</span>'
-            '<span class="g-v">%s</span></div>'
-            '<div class="g-item"><span class="g-k">💵 以损定量仓位精算</span>'
-            '<span class="g-v">%s</span></div>'
-            '<div class="g-verdict %s">%s</div></div>'
-            % (esc(struct_left), esc(struct_mid), _st_cls, esc(_st_txt)), unsafe_allow_html=True)
-if _s.get("stop_override"):
-    st.caption("🌟 【底部衰竭反转信号】止损位已强制设为最近 3 天最低点 %.4f，买入金额已据此重算。绝对底线 %+.1f%% 不受场景影响。"
-               % (bot.safe_float(_s.get("abs_stop")), float(cfg.get("absolute_stop_pct", -3.0) or -3.0)))
-# ── v9.1：防动态追跌实时校验信息 + 冻结防线状态 ──
-_chase = _s.get("chase") or {}
-if _chase.get("checked"):
-    st.caption("🛑 防动态追跌：今低 %.4f / 现价 %.4f / 反弹 %+.3f%%（阈值 > %.1f%%）→ %s"
-               % (bot.safe_float(_chase.get("today_low")), bot.safe_float(_chase.get("price")),
-                  bot.safe_float(_chase.get("bounce_pct")), bot.safe_float(_chase.get("threshold_pct")),
-                  "通过" if not _chase.get("blocked") else "已静默买入信号"))
-if struct.get("active") and not struct.get("closed") and struct.get("frozen"):
-    st.caption("🔒 防线已冻结（%s）：止损线 %.4f 来自基准 %s，随持仓记录存入数据库；"
-               "后续结构止损只比这条线，不随实时今低变化，清仓开启新一轮才重算。"
-               % (esc(struct.get("frozen_at") or "建仓时"),
-                  bot.safe_float(struct.get("frozen_abs_stop")),
-                  esc(struct.get("frozen_basis_label") or "支撑基准")))
-# v9：计算层最终校验未通过时的显式提示（区分防追跌与止损线 ≥ 现价）
-_fc = str(_s.get("final_check") or "")
-if _fc.startswith("FAIL chase_guard") and not ruled["market_context"].get("chase_guard_block"):
-    _warn(rules.CHASE_GUARD_UI + " " + str(_s.get("reason") or ""))
-elif _fc.startswith("FAIL") and not ruled["market_context"].get("stop_check_block"):
-    _warn(rules.STOP_CHECK_UI + " " + str(_s.get("reason") or ""))
+
+def _ovitem(label, key):
+    """获取失败或无数值时只显示灰色「获取失败」，绝不显示缓存/错误数值。"""
+    if str(_ovstatus.get(key) or "") == "failed" or _ovv.get(key) is None:
+        return '<span class="ov-item ov-fail">%s：获取失败</span>' % esc(label)
+    return '<span class="ov-item">%s：%s</span>' % (esc(label), _ov_num(_ovv.get(key)))
+
+
+st.markdown('<div class="ovboard">%s</div>' %
+            "".join(_ovitem(k, v) for k, v in _ovitems), unsafe_allow_html=True)
+
+# ── 底层计算流水（新闻扫描 / 防线取数 / 资金流明细）默认收起 ──
+with st.expander("🔍 点击查看底层计算日志", expanded=False):
+    # ── 方向闸门状态条（资金流否决器 + 日线方向，紧凑一行，不新增大面板） ──
+    ff = ff if isinstance(ff, dict) else {}
+    _main_net = bot._num(ff.get("main_net"))
+    if not ff.get("available") or _main_net is None:
+        fund_txt = "资金流不可用 · " + ("按配置强制静默" if mctx.get("fundflow_veto") else "按配置放行")
+        fund_cls = "flat"
+    else:
+        _thr = bot.safe_float(cfg.get("fundflow_veto_outflow"), 150000000.0)
+        fund_txt = "主力净流入 %s%s 元 · %s · 否决线 流出>%s 且破VWAP(%.4f) · %s" % (
+            "+" if _main_net > 0 else "", fm(_main_net),
+            str(ff.get("scope") or "东方财富"), fm(_thr), vwap,
+            "⛔ 双条件成立，否决买点" if mctx.get("fundflow_veto") else
+            ("价格强硬站上 VWAP，放行" if _main_net < -_thr else "未达否决线，放行"))
+        fund_cls = "up" if _main_net > 0 else "down"
+    if mctx.get("prev_avg"):
+        daily_txt = "昨均价 %.4f / 现价 %s · %s · 资金%s" % (
+            mctx["prev_avg"], ("%.4f" % price) if price else "—",
+            "已跌破" if mctx.get("below_prev_vwap") else "未跌破",
+            "偏空" if mctx.get("daily_fund_bearish") else "偏多")
+    else:
+        daily_txt = "昨日均价不可得 · 方向过滤跳过"
+    daily_cls = "down" if mctx.get("daily_down") else "up"
+    gate_ok = not (mctx.get("fundflow_veto") or mctx.get("daily_block_long")
+                   or (reg.get("allow_buy") is False and not ex.get("enabled")))
+    gate_txt = "✅ 买点 / 低吸放行" if gate_ok else "⛔ 买点 / 低吸强制静默"
+    st.markdown('<div class="gate">'
+                '<div class="g-item"><span class="g-k">🛡️ 资金流否决器（东方财富）</span>'
+                '<span class="g-v %s">%s</span></div>'
+                '<div class="g-item"><span class="g-k">📉 日线方向过滤</span>'
+                '<span class="g-v %s">%s</span></div>'
+                '<div class="g-verdict %s">%s</div></div>'
+                % (fund_cls, esc(fund_txt), daily_cls, esc(daily_txt),
+                   "ok" if gate_ok else "bad", esc(gate_txt)), unsafe_allow_html=True)
+
+    # ── v8：最小买入金额（防手续费陷阱）静默提示，仅在因金额过小放弃交易时显示 ──
+    if ruled["market_context"].get("min_amount_block"):
+        _warn(rules.MIN_AMOUNT_UI)
+
+    # ── v9：结构防线最终校验（止损线 ≥ 现价）静默提示，仅在禁止接飞刀时显示 ──
+    if ruled["market_context"].get("stop_check_block"):
+        _warn(rules.STOP_CHECK_UI)
+
+    # ── v9.1：防动态追跌静默提示（现价贴着今日低点） ──
+    if ruled["market_context"].get("chase_guard_block"):
+        _warn(rules.CHASE_GUARD_UI)
+
+    # ── 宏观 + 外围分级联动风控状态条（v10：三行实时外围水温） ──
+    _ms = sent_u if isinstance(sent_u, dict) else {}
+    _md = daily_u if isinstance(daily_u, dict) else {}
+    _op = rules.overseas_pct_text
+    _on = ov.get("night") if isinstance(ov, dict) and isinstance(ov.get("night"), dict) else {}
+    _ol = ov.get("live") if isinstance(ov, dict) and isinstance(ov.get("live"), dict) else {}
+    _hl = state.get(bot.OVERSEAS_HIGH_KEY) or {}
+    _hlocked = bool(isinstance(_hl, dict) and _hl.get("date") == today and _hl.get("triggered"))
+    _tier = rules.overseas_tier(ov if isinstance(ov, dict) else {}, cfg, locked=_hlocked)
+    _r1 = "🌍 隔夜底色：SOX 收盘 %s" % _op(_on.get("sox_pct"))
+    _r2 = "🇺🇸 盘中实时：纳指期指 %s | 英伟达 %s" % (
+        _op(_ol.get("nq_pct")), _op(_ol.get("nvda_pct")))
+    _r3 = "🇯🇵 亚洲联动：日经 %s | 韩国KOSPI %s" % (
+        _op(_ol.get("nikkei_pct")), _op(_ol.get("kospi_pct")))
+    _lvl_cls = "down" if _tier["high"] else ("flat" if _tier["degrade"] else "up")
+    _lvl_txt = (("⛔ " if _tier["high"] else "⚠️ " if _tier["degrade"] else "✅ ") +
+                _tier["label"] + "：" + _tier["reason"])
+    _mv = macro.get("score")
+    if isinstance(_mv, (int, float)):
+        _sent_txt = "AI 情绪 %+.2f（%s）· %d 条新闻%s · 扫描 %s" % (
+            bot.safe_float(_mv), esc(macro.get("engine") or "—"),
+            int(bot.safe_float(macro.get("news_count"))),
+            " · 含新闻联播" if macro.get("cctv") else "", esc(str(_ms.get("at") or "—")[-8:]))
+        _sent_cls = "down" if _mv < 0 else "up"
+    else:
+        _sent_txt = "情绪评分暂不可用（%s）· 点上方「⚡ 立即巡检」生成（后台每 30 分钟自动扫描）" % esc(macro.get("engine") or "—")
+        _sent_cls = "flat"
+    _daily_txt = "盘前日报 %s · 阈值 情绪 %+.2f / 当日跌幅 %+.1f%%" % (
+        esc(str(_md.get("at") or "未生成")[:16]),
+        bot.safe_float(cfg.get("sentiment_block_threshold"), -0.8),
+        bot.safe_float(cfg.get("market_crash_pct"), -5.0))
+    if _tier["high"]:
+        _brake_cls, _gate_cls = "down", "bad"
+        _brake_txt = "⛔ 外围高危：今日全部买入信号已暂停"
+        _verdict = "⛔ 外围高危 · 今日买入信号已暂停"
+    elif macro.get("brake"):
+        _brake_cls, _gate_cls = "down", "bad"
+        _brake_txt = "⛔ 刹车中：" + esc(macro.get("reason") or "重大利空/市场异常")
+        _verdict = "⛔ 今日静默全部买入"
+    elif _tier["degrade"]:
+        _brake_cls, _gate_cls = "flat", "ok"
+        _brake_txt = "✅ 双刹车未触发"
+        _verdict = "⚠️ 外围降级 · 建仓需极度地量 + 站上VWAP + 主力净流入"
+    else:
+        _brake_cls, _gate_cls = "up", "ok"
+        _brake_txt = "✅ 双刹车未触发"
+        _verdict = "✅ 买入信号按场景执行"
+    _rows = [(_r1, "flat", "实时"), (_r2, "flat", "实时"), (_r3, "flat", "实时"),
+             (_lvl_txt, _lvl_cls, ""),
+             ("📰 宏观与新闻风控（akshare + 大模型情绪）", _sent_cls, _sent_txt),
+             ("📅 盘前宏观情绪日报 / 刹车阈值", _brake_cls,
+              esc(_brake_txt) + " ｜ " + _daily_txt)]
+    _html = '<div class="gate">'
+    for _k, _c, _v in _rows:
+        _html += ('<div class="g-item"><span class="g-k">%s</span>'
+                  '<span class="g-v %s">%s</span></div>') % (esc(_k), _c, _v)
+    _html += '<div class="g-verdict %s">%s</div></div>' % (_gate_cls, esc(_verdict))
+    st.markdown(_html, unsafe_allow_html=True)
+
+    # ── 结构止损 + 以损定量状态条 ──
+    _s, _p = sp["support"], sp["plan"]
+    _pol = sp.get("policy") or {}
+    _break_min = reg.get("break_buffer_min")
+    _break_min = float(_break_min if _break_min is not None else (cfg.get("break_confirm_minutes", 10) or 10))
+    if _s.get("valid"):
+        struct_left = ("今低 %s / 昨低 %s → 基准取%s %.4f · 绝对止损线 %.4f（-%d × %.4f）"
+                       " · 最终校验通过（止损线 < 现价 %.4f）") % (
+            esc(_s.get("today_low") or "—"), esc(_s.get("prev_low") or "—"),
+            esc(_s.get("basis_label") or "支撑基准"), bot.safe_float(_s.get("support")),
+            bot.safe_float(_s.get("abs_stop")),
+            int(bot.safe_float(_s.get("ticks"), 2)), bot.safe_float(_s.get("tick"), 0.001),
+            bot.safe_float(_s.get("price")))
+    else:
+        struct_left = "结构防线不可得：" + esc(_s.get("reason") or "")
+    if _p.get("valid"):
+        struct_mid = "%s(%.0f%%) · 建议买入 %s 元（%s 份整手）· 若破位最大亏损 %s 元 · 理论金额 %s 元" % (
+            str(_pol.get("label") or "半仓"), bot.safe_float(_pol.get("ratio"), 0.5) * 100,
+            fm(_p.get("suggest_amount")), format(int(bot.safe_float(_p.get("suggest_qty"))), ","),
+            fm(_p.get("actual_max_loss")), fm(_p.get("raw_amount")))
+    else:
+        struct_mid = "以损定量不可用：" + esc(_p.get("reason") or "")
+    _buf_txt = "下跌期零缓冲" if _break_min <= 0 else "%.0f 分钟确认" % _break_min
+    if struct.get("active") and not struct.get("closed"):
+        _st_txt = "持仓中 · %s 建仓 · 破位计时 %s · %s%s" % (
+            esc(struct.get("buy_date") or "—"), esc(struct.get("break_since") or "未破位"), _buf_txt,
+            " · 🔒 防线已冻结" if struct.get("frozen") else "")
+        _st_cls = "bad" if struct.get("break_since") else "ok"
+    else:
+        _st_txt, _st_cls = "暂无结构持仓 · " + _buf_txt, "ok"
+    st.markdown('<div class="gate">'
+                '<div class="g-item"><span class="g-k">🧱 结构防线（今低破昨低用今低 / 撑住用昨低）</span>'
+                '<span class="g-v">%s</span></div>'
+                '<div class="g-item"><span class="g-k">💵 以损定量仓位精算</span>'
+                '<span class="g-v">%s</span></div>'
+                '<div class="g-verdict %s">%s</div></div>'
+                % (esc(struct_left), esc(struct_mid), _st_cls, esc(_st_txt)), unsafe_allow_html=True)
+    if _s.get("stop_override"):
+        st.caption("🌟 【底部衰竭反转信号】止损位已强制设为最近 3 天最低点 %.4f，买入金额已据此重算。绝对底线 %+.1f%% 不受场景影响。"
+                   % (bot.safe_float(_s.get("abs_stop")), float(cfg.get("absolute_stop_pct", -3.0) or -3.0)))
+    # ── v9.1：防动态追跌实时校验信息 + 冻结防线状态 ──
+    _chase = _s.get("chase") or {}
+    if _chase.get("checked"):
+        st.caption("🛑 防动态追跌：今低 %.4f / 现价 %.4f / 反弹 %+.3f%%（阈值 > %.1f%%）→ %s"
+                   % (bot.safe_float(_chase.get("today_low")), bot.safe_float(_chase.get("price")),
+                      bot.safe_float(_chase.get("bounce_pct")), bot.safe_float(_chase.get("threshold_pct")),
+                      "通过" if not _chase.get("blocked") else "已静默买入信号"))
+    if struct.get("active") and not struct.get("closed") and struct.get("frozen"):
+        st.caption("🔒 防线已冻结（%s）：止损线 %.4f 来自基准 %s，随持仓记录存入数据库；"
+                   "后续结构止损只比这条线，不随实时今低变化，清仓开启新一轮才重算。"
+                   % (esc(struct.get("frozen_at") or "建仓时"),
+                      bot.safe_float(struct.get("frozen_abs_stop")),
+                      esc(struct.get("frozen_basis_label") or "支撑基准")))
+    # v9：计算层最终校验未通过时的显式提示（区分防追跌与止损线 ≥ 现价）
+    _fc = str(_s.get("final_check") or "")
+    if _fc.startswith("FAIL chase_guard") and not ruled["market_context"].get("chase_guard_block"):
+        _warn(rules.CHASE_GUARD_UI + " " + str(_s.get("reason") or ""))
+    elif _fc.startswith("FAIL") and not ruled["market_context"].get("stop_check_block"):
+        _warn(rules.STOP_CHECK_UI + " " + str(_s.get("reason") or ""))
 
 st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
 tab1, tab2 = st.tabs(["分时图", "日K图"])
