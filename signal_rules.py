@@ -106,7 +106,39 @@ OVERSEAS_NOTE = (
 LIGHT_RED, LIGHT_YELLOW, LIGHT_GREEN = "red", "yellow", "green"
 LIGHT_ICON = {"red": "🔴", "yellow": "🟡", "green": "🟢"}
 LIGHT_LABEL = {"red": "强制静默", "yellow": "降级提门槛", "green": "正常放行"}
+# v12.5 状态切换日志：中文灯名与严重度排序（数字越大越危险）
+LIGHT_CN = {"red": "红灯", "yellow": "黄灯", "green": "绿灯"}
+LIGHT_RANK = {"green": 0, "yellow": 1, "red": 2}
 ENV_STRESS_TAG = "【环境承压】"
+
+# v12.5：全天实时动态刷新与降级。旧版把「盘中触发红灯」写入当日锁定后整天解不开，
+# 13:00 外围拉回仍死锁红灯、13:30 恶化也无法实时反映。现在裁决只认「本轮最新数据」，
+# 状态切换时由 bot.sync_macro_light() 落库一行带时间戳的日志（Supabase KV / 本地 JSON）。
+# ── v12.6 基于历史分位的位置感知（Location Awareness） ──
+LOC_WINDOW_DAYS = 250                 # 观察窗口：过去 250 个交易日收盘价
+LOC_HIGH_PCT = 80.0                   # ≥80% 分位 → 高位区
+LOC_LOW_PCT = 20.0                    # ≤20% 分位 → 低位区
+LOC_HIGH_FACTOR = 0.5                 # 高位区：建议买入金额 × 0.5（仓位减半）
+LOC_LOW_BET_RATIO = 0.3               # 低位博弈：仓位限制 30%
+LOC_BET_DROP_PCT = -2.0               # 低位博弈：单日跌幅 > 2%
+LOC_HIGH_WARN = "【⚠️ 历史高位区域，谨防高位诱多，已强制减半仓位】"
+LOC_LOW_BET_TAG = "【💎 历史低位博弈，胜率较高】"
+LOC_NO_DATA_NOTE = "数据不足，按中位处理"
+LOCATION_NOTE = (
+    "📍 位置感知（v12.6）：当前价在过去 250 个交易日收盘价中的百分位，≥80% 高位区"
+    "（买点金额强制 ×0.5，推送附【⚠️ 历史高位区域，谨防高位诱多，已强制减半仓位】）；"
+    "≤20% 低位区（下跌期封印新增豁免：单日跌幅 >2% 且尾盘极度缩量时，"
+    "允许触发一次【低位博弈】买点，仓位限制 30%，推送标签【💎 历史低位博弈，胜率较高】）；"
+    ">20% 且 <80% 中位区完全不做特殊干预，按原有仓位比例与止盈止损规则执行，推送不加后缀。"
+    "数据不足 250 天一律按中位区处理并显示「数据不足，按中位处理」。")
+
+
+DYNAMIC_NOTE = (
+    "🚦 全天实时动态刷新（v12.5）：每一轮巡检 / 页面重绘都按「本轮最新外围涨跌幅」重新裁决，"
+    "绝不记住早盘的旧红灯。外围拉回脱离极值/共振 → 红→黄/绿并重新允许寻找买点；"
+    "盘中再度恶化跌破阈值 → 绿/黄→红并立即掐断全部买入信号。仅「连最后收盘价都拿不到」的"
+    "数据全盲区才保守沿用上一次红灯（防瞎眼交易），数据恢复即刻重新裁决。"
+    "每次状态切换写入一行 [HH:MM] 时间戳日志，UI 总控横幅下方与折叠面板均可查。")
 # 卡片2「主力资金」科学阈值（单位：元）
 FUND_LIGHT_RED_OUTFLOW = 300000000.0      # 净流出 > 3.0 亿 且 破 VWAP → 红灯
 FUND_LIGHT_YELLOW_OUTFLOW = 100000000.0   # 净流出 1.0 - 3.0 亿 且 破 VWAP → 黄灯
@@ -125,10 +157,36 @@ BANNER_BLIND = "🚫 数据获取失败，强制静默（含建仓与正T低吸�
 # v12.3：收盘后 / 非交易日资金流接口按时段关闭属正常现象，不盲目红灯。
 # 由数据层 fetch_fundflow() 明确确认并写入 closed / market_phase，规则层只认该契约字段。
 FUND_CLOSED_OK = "已收盘 / 非交易时段：资金流接口按时段正常关闭（非盘中数据盲区），不触发强制静默"
+# ══════════════════════════════════════════════════════════════════
+# v12.4：外围「极值触发 + 共振触发」双轨判定（纯计算、不联网、不看交易时段）
+#   修复 v12.3 致命 Bug：卡片1 原读 overseas_tier()，而它带 10:00-14:50 时间窗口，
+#   收盘后 / 盘前一律 level="off" → 外围 -5% 暴跌却显示绿灯「环境安全」。
+#   本组判定只看「有没有涨跌幅数据」（含 last_close 最后收盘价），有数据就裁决，
+#   供卡片1 / 总控横幅 / 折叠面板 / 买入静默共用同一份结果，彻底消除 UI 与后台脱节。
+#   阈值全部可由 config.json 覆盖，未配置时用下列默认值。
+# ══════════════════════════════════════════════════════════════════
+CONS_EXTREME_US = -6.0          # 费半期指 / 英伟达 / 隔夜SOX 跌幅 > 6.0% → 极值红灯
+CONS_EXTREME_ASIA = -5.0        # 日经225 / 韩国KOSPI 跌幅 > 5.0% → 极值红灯
+CONS_HIGH = {                   # 共振高危线：≥2 项同时跌破 → 系统性崩盘红灯
+    "sox_pct": -3.0,            # SOX 隔夜
+    "nq_pct": -2.0,             # 纳指期指
+    "nvda_pct": -3.5,           # 英伟达夜盘
+    "nikkei_pct": -2.5,         # 日经225
+    "kospi_pct": -2.5,          # 韩国KOSPI
+}
+CONS_MID_HI = -5.0              # 黄灯：中等跌幅区间下沿（费半 -3.0% ~ -5.0%）
+CONS_MID_LO = -3.0              #                          上沿
+CONS_RESONANCE_MIN = 2          # 共振至少触发的条件数
+CONS_LABELS = {"sox_pct": "隔夜SOX", "nq_pct": "纳指期指", "nvda_pct": "英伟达",
+               "nikkei_pct": "日经225", "kospi_pct": "韩国KOSPI",
+               "sox_fut_pct": "费半期指"}
 LIGHT_NOTE = (
-    "🚦 三态红绿灯总控（v12.3）：【宏观与外围】高危/降级/正常三态，"
-    "叠加国内新闻情绪 < -0.8 红灯、-0.8~-0.5 黄灯；外围数据获取失败一律红灯（数据盲区防守），"
-    "但采用「最后一笔收盘价」的 last_close 不算失败。"
+    "🚦 三态红绿灯总控（v12.4）：【宏观与外围】采用「极值 + 共振」双轨：极值="
+    "费半期指/英伟达/隔夜SOX 跌>6.0% 或 日经/KOSPI 跌>5.0%；共振="
+    "SOX隔夜>3.0% / 纳指期指>2.0% / 英伟达>3.5% / 日经>2.5% / KOSPI>2.5% 中≥2项；"
+    "叠加国内新闻情绪 < -0.8 红灯；仅 1 项共振触发或费半中等跌幅或情绪 -0.8~-0.5 黄灯。"
+    "判定只看涨跌幅数据（含最后收盘价 last_close），收盘后/盘前同样生效，不再受时间窗口误伤；"
+    "只有连最后收盘价都拿不到的 failed 项才走数据盲区防守（强制红灯）。"
     "【主力资金】净流出 >3.0亿 且破 VWAP 红灯、1.0~3.0亿 且破 VWAP 黄灯（须极度缩量）、"
     "流出 <1.0亿 或净流入 绿灯；盘中数据盲区红灯，但收盘后/非交易日接口按时段关闭不红灯。"
     "【结构防跌】仅红绿两态，创新低或距今低反弹 <0.5% 为红灯，VWAP 仅作展示不参与判定。"
@@ -250,6 +308,280 @@ def overseas_tier(ov, cfg, now=None, locked=False):
             "nq_pct": nq, "window": "%s-%s" % (_clock(a), _clock(b))}
 
 
+def _cons_cfg(cfg):
+    """v12.4 共振/极值阈值：全部可由 config.json 覆盖，未配置用模块常量。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    def g(k, d):
+        return _as_float(cfg.get(k, d), d)
+    return {
+        "ext_us": g("consensus_extreme_us_pct", CONS_EXTREME_US),
+        "ext_asia": g("consensus_extreme_asia_pct", CONS_EXTREME_ASIA),
+        "high": {k: g("consensus_high_" + k, v) for k, v in CONS_HIGH.items()},
+        "mid_hi": g("consensus_mid_hi", CONS_MID_HI),
+        "mid_lo": g("consensus_mid_lo", CONS_MID_LO),
+        "min": max(2, int(g("consensus_resonance_min", CONS_RESONANCE_MIN))),
+    }
+
+
+def _cons_le(v, thr):
+    """整数化「v <= thr」：跌到 -2.50% 即算触发，专治 -2.5000001 边界误放行。"""
+    try:
+        return int(round(float(v) * 100)) <= int(round(float(thr) * 100))
+    except Exception:
+        return False
+
+
+def overseas_consensus(ov, cfg=None, fstat=None, locked=False, now=None):
+    """v12.4 外围红灯/黄灯/绿灯「极值 + 共振」双轨裁决（纯计算、不联网）。
+
+    红灯（满足其一即红灯）：
+      ① 极值（单兵核弹）：费半期指/英伟达/隔夜SOX 跌破 ext_us(-6.0%)，
+         或 日经225/韩国KOSPI 跌破 ext_asia(-5.0%)；
+      ② 共振（系统性崩盘）：sox<-3.0 / nq<-2.0 / nvda<-3.5 / nikkei<-2.5 /
+         kospi<-2.5 这 5 项中 ≥ min(2) 项同时跌破；
+      ③ 当日外围高危已锁定（run_once 落库的 OVERSEAS_HIGH_KEY）。
+    黄灯（未触发红灯时，满足其一）：
+      ① 共振条件只有 1 项被触发（单市场波动，不封杀）；
+      ② 隔夜SOX/费半跌幅落在 -3.0% ~ -5.0% 中等区间且无其它指数共振；
+      ③ 国内新闻情绪 -0.5 ~ -0.8（由 traffic_lights 叠加）。
+    绿灯：其余（正常噪音，避免错杀 A 股独立行情）。
+
+    关键：只要 5 项里有任何有效数值（ok / last_close 最后收盘价）就执行裁决，
+    完全不看交易时段；仅「连最后收盘价都拿不到」的 failed 项被排除，
+    由调用方按「数据盲区防守」处理。这样收盘后 / 盘前外围暴跌也能正常亮红灯。
+
+    v12.4 尾盘解锁：14:15-14:50 内若当前实时数据已脱离「极值/共振」区间
+    （外围大幅拉回），忽略「当日高危锁定」，把红灯降级为黄灯（不是绿灯），
+    保留苛刻条件，给 A 股尾盘一次抄底机会。数据盲区 failed 不参与解锁。
+
+    v12.5 全天动态刷新：只要本轮有有效数值（ok / last_close），就完全按本轮数据
+    重新裁决，绝不因为早盘触发过红灯而死锁；locked 只在「连最后收盘价都拿不到」
+    的全盲区时保守沿用上一次红灯（防瞎眼交易），数据一恢复立即重新裁决。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    fstat = fstat if isinstance(fstat, dict) else {}
+    o = ov if isinstance(ov, dict) else {}
+    night = o.get("night") if isinstance(o.get("night"), dict) else {}
+    live = o.get("live") if isinstance(o.get("live"), dict) else {}
+    raw = {
+        "sox_pct": night.get("sox_pct"),
+        "nq_pct": live.get("nq_pct"),
+        "nvda_pct": live.get("nvda_pct"),
+        "nikkei_pct": live.get("nikkei_pct"),
+        "kospi_pct": live.get("kospi_pct"),
+        "sox_fut_pct": live.get("sox_fut_pct"),
+    }
+    # failed = 连「最后收盘价」都拿不到 → 排除，绝不参与裁决、绝不透出旧数值
+    vals = {}
+    for k, v in raw.items():
+        if str(fstat.get(k) or "") == "failed":
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+            vals[k] = float(v)
+
+    c = _cons_cfg(cfg)
+    P, L = overseas_pct_text, CONS_LABELS
+    red_hits, yellow_hits = [], []
+    extreme_hits, high_hits, mid_hits = [], [], []
+    ext_keys = []
+
+    # ① 极值触发（单兵核弹，防单一市场突发黑天鹅）
+    for k in ("sox_fut_pct", "nvda_pct", "sox_pct"):
+        v = vals.get(k)
+        if v is not None and _cons_le(v, c["ext_us"]):
+            extreme_hits.append("%s %s 跌幅超过极值线 %s" % (L[k], P(v), P(c["ext_us"])))
+            ext_keys.append(k)
+    for k in ("nikkei_pct", "kospi_pct"):
+        v = vals.get(k)
+        if v is not None and _cons_le(v, c["ext_asia"]):
+            extreme_hits.append("%s %s 跌幅超过极值线 %s" % (L[k], P(v), P(c["ext_asia"])))
+            ext_keys.append(k)
+    if extreme_hits:
+        red_hits.append("极值触发红灯（单兵核弹）：" + "；".join(extreme_hits))
+
+    # ② 共振触发（≥N 项同时跌破各自高危线 → 系统性风险）
+    high_hits = [(k, v) for k, v in vals.items()
+                 if k in c["high"] and _cons_le(v, c["high"][k])]
+    if len(high_hits) >= c["min"]:
+        _names = "、".join(L[k] for k, _ in high_hits)
+        _detail = "、".join("%s %s" % (L[k], P(v)) for k, v in high_hits)
+        red_hits.append("%s 共振下跌，触发红灯（%d 项跌幅超各自高危线：%s）"
+                        % (_names, len(high_hits), _detail))
+
+    # ── v12.4 尾盘解锁（14:15-14:50）：盘中红灯但外围大幅拉回，脱离极值/共振区间 ──
+    now = now or now_cn()
+    _ta = _hhmm(cfg.get("overseas_tail_unlock_open", "14:15"))
+    _tb = _hhmm(cfg.get("overseas_tail_unlock_close", "14:50"))
+    _m = minutes_of(now)
+    _okday, _ = is_trading_day(now)
+    in_tail = bool(_okday and _ta <= _m <= _tb)
+    tail_on = int(_as_float(cfg.get("overseas_tail_unlock_enabled", 1), 1)) == 1
+    live_red = bool(extreme_hits) or len(high_hits) >= c["min"]
+    # 必须有有效数据（含 last_close）、当日确实触发过红灯（locked）、且当前实时数据
+    # 已脱离极值/共振区间，才允许「尾盘解锁」。
+    # v12.5 修正：不能只因处于 14:15-14:50 就把全天正常绿灯无差别压成黄灯，
+    # 也不能覆盖「仅 1 项共振」的真实黄灯成因；解锁仅针对「当日曾红灯」的降级。
+    tail_unlocked = bool(tail_on and in_tail and vals and locked and not live_red)
+
+    # ③ 当日高危锁定：v12.5 起不再造成「盘中红死锁」。
+    # 只有「连最后收盘价都拿不到」的全盲区（vals 为空）才保守沿用上一次红灯；
+    # 只要本轮有有效数值就按本轮实时数据重新裁决（红→黄/绿 / 绿→红都允许）。
+    # 尾盘解锁窗口内同样忽略锁定，避免「卡片黄灯、后台仍静默」的新脱节。
+    if locked and not tail_unlocked and not vals:
+        red_hits.append("外围数据全盲区：沿用上一次红灯（数据恢复后立即重判，非当日死锁）")
+
+    # ④ 黄灯（未触发红灯时）
+    high_keys = {k for k, _ in high_hits}
+    mid_hits = [(k, v) for k, v in vals.items()
+                if k in c["high"] and k not in high_keys
+                and c["mid_hi"] <= v <= c["mid_lo"]]
+    if not red_hits:
+        if len(high_hits) == 1:
+            k, v = high_hits[0]
+            if k == "sox_pct" and c["mid_hi"] <= v <= c["mid_lo"]:
+                yellow_hits.append("隔夜SOX %s 处于 %.1f%% ~ %.1f%% 中等跌幅区间且无其它指数共振，"
+                                   "触发黄灯（降级提门槛）" % (P(v), c["mid_hi"], c["mid_lo"]))
+            else:
+                yellow_hits.append("仅 %s %s 单一条件触发高危线，未形成共振，"
+                                   "触发黄灯（降级提门槛）" % (L[k], P(v)))
+        elif mid_hits:
+            _md = "、".join("%s %s" % (L[k], P(v)) for k, v in mid_hits)
+            yellow_hits.append("%s 处于中等跌幅区间（%.1f%% ~ %.1f%%）且无其它指数共振，"
+                               "触发黄灯（降级提门槛）"
+                               % (_md, c["mid_hi"], c["mid_lo"]))
+    # 尾盘解锁：强制降级为黄灯（不是绿灯），保留「极度缩量+站上VWAP+资金流入」苛刻条件
+    if tail_unlocked and not red_hits:
+        yellow_hits.append("尾盘 %s-%s 窗口：外围已脱离极值/共振区间，红灯降级为黄灯"
+                           "（保留苛刻条件，给 A 股尾盘一次抄底机会）"
+                           % (_clock(_ta), _clock(_tb)))
+
+    level = LIGHT_RED if red_hits else LIGHT_YELLOW if yellow_hits else LIGHT_GREEN
+    hits = red_hits + yellow_hits
+    if hits:
+        reason = "；".join(hits)
+    elif not vals:
+        reason = "外围 5 项指标均无有效数值（连最后收盘价都拿不到）→ 交由数据盲区防守"
+    else:
+        reason = "外围 5 项指标未达极值 / 共振 / 中等阈值，国内买点正常放行"
+
+    trigger_labels = sorted(set([L[k] for k in ext_keys] +
+                                [L[k] for k, _ in high_hits] +
+                                [L[k] for k, _ in mid_hits]))
+    return {
+        "level": level, "red": level == LIGHT_RED, "yellow": level == LIGHT_YELLOW,
+        "green": level == LIGHT_GREEN, "locked": bool(locked),
+        "lock_effective": bool(locked and not tail_unlocked and not vals),
+        "decision_basis": "live" if vals else "blind",
+        "red_hits": red_hits, "yellow_hits": yellow_hits, "hits": hits,
+        "reason": reason, "trigger_labels": trigger_labels,
+        "extreme_hits": extreme_hits,
+        "high_hits": [{"key": k, "label": L[k], "pct": v, "threshold": c["high"][k]}
+                      for k, v in high_hits],
+        "mid_hits": [{"key": k, "label": L[k], "pct": v} for k, v in mid_hits],
+        "indexes": {k: v for k, v in vals.items() if k in L},
+        "data_ok": bool(vals),
+        "tail_unlocked": tail_unlocked, "in_tail_window": in_tail,
+        "tail_window": "%s-%s" % (_clock(_ta), _clock(_tb)), "live_red": live_red,
+        "thresholds": {"ext_us": c["ext_us"], "ext_asia": c["ext_asia"],
+                       "high": dict(c["high"]), "min": c["min"]},
+    }
+
+
+def light_transition_text(prev, cur, now=None, reason=""):
+    """v12.5 状态切换日志单行文案（纯计算、不联网、不读写状态）。
+
+    同一灯态或无有效旧状态 → 返回 ""；发生切换 → 例如：
+      "[13:45] 外围情绪修复，宏观风控由红灯降级为绿灯，已重新允许寻找买点（…）"
+      "[13:30] 外围风险恶化，宏观风控由绿灯升级为红灯，已掐断当天全部买入信号（…）"
+    """
+    if prev not in LIGHT_RANK or cur not in LIGHT_RANK or prev == cur:
+        return ""
+    now = now or now_cn()
+    stamp = "[%s]" % now.strftime("%H:%M")
+    a, b = LIGHT_CN[prev], LIGHT_CN[cur]
+    if LIGHT_RANK[cur] < LIGHT_RANK[prev]:
+        head = "外围情绪修复，宏观风控由%s降级为%s" % (a, b)
+        act = "已重新允许寻找买点" if cur == LIGHT_GREEN else "改为苛刻放行"
+    else:
+        head = "外围风险恶化，宏观风控由%s升级为%s" % (a, b)
+        act = "已掐断当天全部买入信号" if cur == LIGHT_RED else "已提高建仓门槛"
+    detail = str(reason or "").replace("\n", " ").strip()
+    if len(detail) > 90:
+        detail = detail[:90] + "…"
+    return "%s %s，%s%s" % (stamp, head, act, ("（" + detail + "）") if detail else "")
+
+
+def location_gate(mc, cfg=None):
+    """v12.6 位置感知裁决（纯计算）：把数据层算好的分位映射到高/中/低三区。
+
+    高位区（≥80%）→ amount_factor=0.5 + 高位警告；低位区（≤20%）→ 低位博弈豁免入口；
+    中位区（>20% 且 <80%）→ amount_factor=1.0、无 warn、无 tag，完全不做特殊干预。
+    数据不足 250 天 / 无 location 上下文 → 一律按中位区处理并带 LOC_NO_DATA_NOTE。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    mc = mc if isinstance(mc, dict) else {}
+    loc = mc.get("location") if isinstance(mc.get("location"), dict) else {}
+    pct = loc.get("pct")
+    pct = float(pct) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None
+    # 分位值为空 / 数据不足 / 开关关闭 → 一律按中位区处理，绝不抛异常或误干预
+    avail = (bool(loc.get("available")) and pct is not None
+             and int(_as_float(cfg.get("location_enabled", 1), 1)) == 1)
+    hi = _as_float(cfg.get("location_high_pct", LOC_HIGH_PCT), LOC_HIGH_PCT)
+    lo = _as_float(cfg.get("location_low_pct", LOC_LOW_PCT), LOC_LOW_PCT)
+    high = bool(avail and pct is not None and pct >= hi)
+    low = bool(avail and pct is not None and pct <= lo)
+    zone = "high" if high else "low" if low else "mid"
+    factor = _as_float(cfg.get("location_high_factor", LOC_HIGH_FACTOR), LOC_HIGH_FACTOR) if high else 1.0
+    note = "" if avail else LOC_NO_DATA_NOTE
+    ui_text = ("当前历史分位：%.1f%%（%s）" % (pct, {"high": "高位", "mid": "中位", "low": "低位"}[zone])
+               if avail else "当前历史分位：" + LOC_NO_DATA_NOTE)
+    return {"available": avail, "pct": pct, "zone": zone,
+            "label": {"high": "高位", "mid": "中位", "low": "低位"}[zone],
+            "note": note, "ui_text": ui_text,
+            "bars": loc.get("bars"), "window": loc.get("window"),
+            "day_pct": loc.get("day_pct"), "high": high, "low": low,
+            "mid": not (high or low), "amount_factor": factor,
+            "warn": LOC_HIGH_WARN if high else "", "tag": LOC_LOW_BET_TAG}
+
+
+def low_zone_exemption(mc, sess, cfg, now=None):
+    """v12.6 低位博弈豁免：历史低位 + 下跌期 + 单日跌幅 >2% + 尾盘极度缩量。
+
+    与「连跌3天缩量」的衰竭豁免并列，作为下跌期禁买封印的第二条豁免；
+    命中后允许触发一次【低位博弈】买点，仓位限制 30%。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    mc = mc if isinstance(mc, dict) else {}
+    loc = location_gate(mc, cfg)
+    reg = mc.get("regime") if isinstance(mc.get("regime"), dict) else {}
+    down = bool(reg.get("regime") == "downtrend" or reg.get("allow_buy") is False)
+    day_pct = _as_float(loc.get("day_pct"), 0.0)
+    thr = _as_float(cfg.get("location_bet_drop_pct", LOC_BET_DROP_PCT), LOC_BET_DROP_PCT)
+    drop = bool(day_pct < thr)
+    vol = mc.get("overseas_vol") if isinstance(mc.get("overseas_vol"), dict) else {}
+    shrink = bool(vol.get("shrink_40"))
+    now = now or now_cn()
+    m = minutes_of(now)
+    a = _hhmm(cfg.get("location_bet_tail_open", cfg.get("empty_entry_open", "14:15")))
+    b = _hhmm(cfg.get("location_bet_tail_close", cfg.get("empty_entry_close", "14:50")))
+    in_tail = bool(a <= m <= b)
+    enabled = bool(loc["low"] and down and drop and shrink and in_tail)
+    reason = ("历史低位区（分位 %.1f%% ≤ %.1f%%）+ 下跌期 + 单日跌幅 %.2f%% > 2%% "
+              "+ 尾盘极度缩量（%s-%s）→ 低位博弈豁免成立，允许一次 30%% 仓位买点"
+              % (loc["pct"] if loc["pct"] is not None else 0.0,
+                 _as_float(cfg.get("location_low_pct", LOC_LOW_PCT), LOC_LOW_PCT),
+                 day_pct, _clock(a), _clock(b))) if enabled else \
+             "低位博弈豁免未成立（低位区=%s / 下跌期=%s / 单日跌幅>2%%=%s / 尾盘极度缩量=%s / 尾盘窗口=%s）" \
+             % (loc["low"], down, drop, shrink, in_tail)
+    return {"enabled": enabled,
+            "ratio": _as_float(cfg.get("location_low_bet_ratio", LOC_LOW_BET_RATIO),
+                               LOC_LOW_BET_RATIO),
+            "tag": LOC_LOW_BET_TAG,
+            "reason": reason, "zone": loc["zone"], "pct": loc["pct"],
+            "down": down, "day_pct": day_pct, "drop": drop,
+            "shrink": shrink, "in_tail": in_tail, "tail_window": "%s-%s" % (_clock(a), _clock(b))}
+
+
 def overseas_gate(mr, cfg, now=None, mctx=None, sess=None):
     """把外围分级结果翻译成规则层买入闸门（纯计算）。
 
@@ -261,7 +593,33 @@ def overseas_gate(mr, cfg, now=None, mctx=None, sess=None):
     mc = mctx if isinstance(mctx, dict) else {}
     s = sess if isinstance(sess, dict) else {}
     o = mr.get("overseas") if isinstance(mr.get("overseas"), dict) else {}
-    tier = overseas_tier(o, cfg, now=now, locked=bool(o.get("high_locked")))
+    _lv0 = o.get("live") if isinstance(o.get("live"), dict) else {}
+    _of0 = o.get("fetch_status") if isinstance(o.get("fetch_status"), dict) else {}
+    if not _of0:
+        _of0 = _lv0.get("fetch_status") if isinstance(_lv0.get("fetch_status"), dict) else {}
+    _cgate = overseas_consensus(o, cfg, fstat=_of0,
+                                locked=bool(o.get("high_locked")), now=now)
+    # v12.5 全天动态刷新：只有「连最后收盘价都拿不到」的数据全盲区才沿用当日高危，
+    # 避免早盘红灯死锁到收盘；尾盘解锁窗口同样忽略锁定，与卡片1 / 总控横幅同源。
+    _eff_locked = (bool(o.get("high_locked")) and not _cgate["data_ok"]
+                   and not _cgate["tail_unlocked"])
+    tier = overseas_tier(o, cfg, now=now, locked=_eff_locked)
+    # ── v12.5 与卡片1 / 总控横幅同源 ──
+    # 本轮有有效数值时，买入闸门完全由「极值 + 共振」裁决决定，
+    # 杜绝「卡片已黄/绿灯、后台 v10 单指数高危仍静默」的新脱节；
+    # 数据全盲区或尾盘解锁窗口则沿用原分级结果 / 由 direction_gate 覆盖。
+    if _cgate["data_ok"] and not _cgate["tail_unlocked"]:
+        _cl = _cgate["level"]
+        tier = dict(tier)
+        tier["high"] = _cl == LIGHT_RED
+        tier["degrade"] = _cl == LIGHT_YELLOW
+        tier["ignore"] = _cl == LIGHT_GREEN
+        tier["level"] = ("high" if _cl == LIGHT_RED else
+                         "degrade" if _cl == LIGHT_YELLOW else "ignore")
+        tier["label"] = {"high": "高危·强制静默", "degrade": "降级·苛刻放行",
+                         "ignore": "忽略·正常噪音"}[tier["level"]]
+        tier["reasons"] = _cgate["hits"]
+        tier["reason"] = _cgate["reason"]
     night = o.get("night") if isinstance(o.get("night"), dict) else {}
     live = o.get("live") if isinstance(o.get("live"), dict) else {}
     vol = mc.get("overseas_vol") if isinstance(mc.get("overseas_vol"), dict) else {}
@@ -358,30 +716,37 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     night = ov.get("night") if isinstance(ov.get("night"), dict) else {}
     live = ov.get("live") if isinstance(ov.get("live"), dict) else {}
 
-    # ── 卡片1：宏观与外围风控 ──
-    tier = overseas_tier(ov, cfg, now=now,
-                         locked=bool(high_locked or ov.get("high_locked")))
+    # ── 卡片1：宏观与外围风控（v12.4「极值 + 共振」双轨，与交易时段彻底解耦） ──
+    # 旧版直接读 overseas_tier() 的 high/degrade，而该函数带 10:00-14:50 时间窗口，
+    # 收盘后 / 盘前一律 level="off" → 卡片显绿灯、总控显「环境安全」，与折叠面板里
+    # 已经算出的 -5% 外围暴跌完全脱节（致命 Bug）。改为读 overseas_consensus()：
+    # 只要外围有涨跌幅数据（含 last_close 最后收盘价）就裁决，完全不看交易时段；
+    # 只有连最后收盘价都拿不到的 failed 项才交给「数据盲区防守」。
+    fstat = ov.get("fetch_status") if isinstance(ov.get("fetch_status"), dict) else {}
+    if not fstat:
+        fstat = live.get("fetch_status") if isinstance(live.get("fetch_status"), dict) else {}
+    _locked = bool(high_locked or ov.get("high_locked"))
+    cons = overseas_consensus(ov, cfg, fstat=fstat, locked=_locked, now=now)
+    # v12.5：兼容用的 v10 分级结果同样不得被旧锁定死锁——仅数据全盲区时沿用。
+    _eff_locked = _locked and not cons["data_ok"] and not cons["tail_unlocked"]
+    tier = overseas_tier(ov, cfg, now=now, locked=_eff_locked)
     score = mr.get("score")
     score = score if isinstance(score, (int, float)) and score == score else None
     s_red = _as_float(cfg.get("light_sentiment_red", SENT_LIGHT_RED), SENT_LIGHT_RED)
     s_yel = _as_float(cfg.get("light_sentiment_yellow", SENT_LIGHT_YELLOW), SENT_LIGHT_YELLOW)
     c1_red, c1_yel = [], []
-    if tier["high"]:
-        c1_red.append("外围高危：" + tier["reason"])
-    elif tier["degrade"]:
-        c1_yel.append("外围降级：" + tier["reason"])
+    if cons["red"]:
+        c1_red.append("外围风控：" + cons["reason"])
+    elif cons["yellow"]:
+        c1_yel.append("外围风控：" + cons["reason"])
+    # 国内叠加触发：情绪 < -0.8 红灯、-0.8~-0.5 黄灯
     if score is not None and score < s_red:
         c1_red.append("国内新闻情绪 %+.2f < %+.2f（极度利空）" % (score, s_red))
     elif score is not None and score < s_yel:
         c1_yel.append("国内新闻情绪 %+.2f 落在 %+.2f ~ %+.2f" % (score, s_red, s_yel))
     if mr.get("crash_brake"):
         c1_red.append("宏观异常刹车：" + str(mr.get("reason") or "当日跌幅超过市场异常线"))
-    # ── v12.2 外围数据获取失败 → 强制红灯（数据盲区防守，防瞎眼交易） ──
-    #    绝不允许「降级防守」、绝不允许绿灯放行、绝不允许透出旧缓存数字。
-    #    只有明确标记 failed 的核心指标才触发，窗口外/无快照不误伤；红灯压过任何黄灯。
-    fstat = ov.get("fetch_status") if isinstance(ov.get("fetch_status"), dict) else {}
-    if not fstat:
-        fstat = live.get("fetch_status") if isinstance(live.get("fetch_status"), dict) else {}
+    # 数据盲区防守：failed 项 = 连「最后收盘价」都拿不到 → 强制红灯，绝不显示旧缓存数字。
     failed_labels = [lab for k, lab in
                      (("nikkei_pct", "日经"), ("kospi_pct", "韩国KOSPI"),
                       ("nq_pct", "纳指期指"), ("nvda_pct", "英伟达"),
@@ -394,16 +759,21 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     c1_reason = "；".join(c1_hits) if c1_hits else (
         "外围与新闻情绪均未触发降级，国内买点正常放行")
 
-    def _ov_disp(key, val):
-        """failed 项一律显示「获取失败」，绝不透出旧缓存数值。"""
-        return "获取失败" if str(fstat.get(key) or "") == "failed" else overseas_pct_text(val)
-
-    # v12.3：卡片1 只给风控结论，外围涨跌幅数字统一收敛到「外围数据看板」与
-    # 折叠面板卡片，且一律用红绿放大 HTML 渲染；此处不再罗列 11px 灰色小字数字。
+    # 卡片1 只给风控结论 + 明确触发来源；外围涨跌幅数字统一收敛到「外围数据看板」
+    # 与折叠面板卡片，且一律用红绿放大 HTML 渲染（v12.3 起不再有 11px 灰色小字数字）。
+    _lv_txt = {"red": "红灯·极值/共振", "yellow": "黄灯·降级提门槛",
+               "green": "绿灯·正常放行"}[cons["level"]]
     c1_lines = [
+        "触发来源：%s ｜ 判定：%s ｜ 情绪 %s"
+        % ("、".join(cons["trigger_labels"]) or "无", _lv_txt,
+           ("%+.2f" % score) if score is not None else "不可用"),
+        "红线：半导体极值 %.1f%% / 亚洲极值 %.1f%% / ≥%d 项共振"
+        "（SOX %.1f%%、纳指 %.1f%%、英伟达 %.1f%%、日经·KOSPI %.1f%%）"
+        % (cons["thresholds"]["ext_us"], cons["thresholds"]["ext_asia"],
+           cons["thresholds"]["min"], cons["thresholds"]["high"]["sox_pct"],
+           cons["thresholds"]["high"]["nq_pct"], cons["thresholds"]["high"]["nvda_pct"],
+           cons["thresholds"]["high"]["nikkei_pct"]),
         "外围水温（SOX / 纳指期指 / 英伟达 / 日经 / KOSPI）详见下方「外围数据看板」",
-        "情绪 %s ｜ 外围分级 %s ｜ 卡片仅展示风控结论"
-        % (("%+.2f" % score) if score is not None else "不可用", tier["label"]),
     ]
     if failed_labels:
         c1_lines.append(DATA_BLIND_MSG + "：" + "、".join(failed_labels)
@@ -499,9 +869,13 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     overall = LIGHT_RED if any_red else LIGHT_YELLOW if any_yellow else LIGHT_GREEN
     banner_text = {LIGHT_RED: BANNER_RED, LIGHT_YELLOW: BANNER_YELLOW,
                    LIGHT_GREEN: BANNER_GREEN}[overall]
-    # v12.2：数据盲区红灯时，横幅必须明确写出「数据获取失败，强制静默」
+    # v12.4：卡片1 只要因真实跌幅（极值/共振）红灯，横幅必须是
+    # 「🚫 今日买入信号已暂停」；只有红灯不是由外围跌幅触发、而是纯「数据盲区」引起时
+    # 才使用盲区专用文案。绝不出现「外围暴跌却显示环境安全」的荒谬状态。
     data_blind = bool(failed_labels or fund_blind)
-    if data_blind and overall == LIGHT_RED:
+    _real_drop_red = any(("极值触发" in str(h) or "共振下跌" in str(h))
+                         for h in cons["red_hits"])
+    if data_blind and overall == LIGHT_RED and not _real_drop_red:
         banner_text = BANNER_BLIND
 
     # ── 黄灯苛刻条件：按命中的黄灯卡片取并集（总控「建仓需极度苛刻」） ──
@@ -558,7 +932,8 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
             "data_blind": data_blind, "fund_blind": fund_blind,
             "fund_closed": fund_closed, "fund_unavailable": fund_unavailable,
             "fund_phase": str(ff.get("phase_label") or ""),
-            "overseas_tier": tier, "chase_guard": cg, "score": score,
+            "overseas_tier": tier, "overseas_consensus": cons,
+            "chase_guard": cg, "score": score,
             "main_net": net, "below_vwap": below_vwap,
             "red_names": red_names, "yellow_names": yel_names, "notes": notes}
 
@@ -1206,11 +1581,31 @@ def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
                              overseas=mr.get("overseas"),
                              fundflow=mc.get("fundflow"), sess=sess,
                              overseas_vol=mc.get("overseas_vol"), now=now)
+    # v12.4 尾盘解锁：卡片1 已降级为黄灯时，同步解除 v10「当日高危锁定」的静默，
+    # 改为苛刻放行；否则会出现「界面黄灯、后台仍禁止买入」的新脱节。
+    _cons = traffic.get("overseas_consensus") if isinstance(traffic, dict) else {}
+    if isinstance(_cons, dict) and _cons.get("tail_unlocked"):
+        ov_gate = dict(ov_gate)
+        ov_gate["block_all_buy"] = False
+        ov_gate["high"] = False
+        ov_gate["degrade"] = True
+        ov_gate["level"] = "degrade"
+        ov_gate["label"] = "降级·尾盘解锁"
+        ov_gate["degrade_require"] = True
+        ov_gate["reason"] = ("【外围尾盘解锁】14:15-14:50 外围已脱离极值/共振区间，"
+                             "红灯降级为黄灯（苛刻放行，给 A 股尾盘一次抄底机会）")
+        ov_gate["tag"] = ""
+        ov_gate["locked"] = False
+        ov_gate["notes"] = [n for n in (ov_gate.get("notes") or [])
+                            if "高危" not in n and "静默" not in n] + [ov_gate["reason"]]
     rev = extreme_reversal_exemption(sess, cfg, reg)
+    # v12.6 位置感知：高位减半 / 中位不干预 / 低位博弈豁免（与衰竭豁免并列）
+    loc = location_gate(mc, cfg)
+    low_bet = low_zone_exemption(mc, sess, cfg, now=now)
     gap = mc.get("gap") if isinstance(mc.get("gap"), dict) else se.get("gap")
     gg = gap_gate(gap, cfg, sess, now=now, reversal=rev)
     regime_block = bool(reg.get("allow_buy") is False and not ex.get("enabled")
-                        and not rev["enabled"])
+                        and not rev["enabled"] and not low_bet["enabled"])
     return {
         "enabled": bool(mc),
         "fundflow_veto": bool(mc.get("fundflow_veto")),
@@ -1233,6 +1628,9 @@ def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
         "macro_news_brake": bool(mr.get("news_brake")),
         "macro_crash_brake": bool(mr.get("crash_brake")),
         "macro_reason": str(mr.get("reason") or ""),
+        # ── v12.6 基于历史分位的位置感知 ──
+        "location": loc, "low_bet": low_bet,
+        "location_high": loc["high"], "location_low": loc["low"],
         # ── v10 外围分级联动风控 ──
         "overseas": mr.get("overseas") if isinstance(mr.get("overseas"), dict) else {},
         "overseas_gate": ov_gate,
@@ -1290,6 +1688,29 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     tr = g.get("traffic") if isinstance(g.get("traffic"), dict) else traffic_lights(cfg)
     band = [dict(s) for s in (band_signals or []) if isinstance(s, dict)]
     out_t = []
+    # ── v12.6 位置感知：只在高位/低位做特殊干预，中位区与数据不足完全按原逻辑 ──
+    _lb = g.get("low_bet") if isinstance(g.get("low_bet"), dict) else {}
+    _loc = dict(g.get("location") or {}) or location_gate({}, cfg)
+    _loc["amount_factor"] = _as_float(_loc.get("amount_factor"), 1.0)
+    _loc["low_bet"] = bool(_lb.get("enabled"))
+    _loc["location_tag"] = str(_lb.get("tag") or "") if _lb.get("enabled") else ""
+    if _lb.get("enabled"):
+        _loc["amount_factor"] = _as_float(_lb.get("ratio"), LOC_LOW_BET_RATIO)
+    notes.append("位置感知：" + str(_loc.get("ui_text") or LOC_NO_DATA_NOTE)
+                 + (" ｜ 高位买入金额 × %.1f" % _loc["amount_factor"] if _loc.get("high") else "")
+                 + (" ｜ 低位博弈豁免成立（仓位 30%）" if _lb.get("enabled") else "")
+                 + (" ｜ 中位区不干预" if _loc.get("mid") else ""))
+    if _lb.get("enabled"):
+        _buys = [s for s in band if str(s.get("type")) == "buy_point"]
+        if not _buys:
+            band.append({"type": "buy_point", "metrics": {}, "low_bet": True})
+            notes.append("位置感知：低位博弈豁免已解除下跌期封印，注入一次【低位博弈】买点（仓位 30%）")
+        else:
+            # 已有买点时收敛为唯一一个「低位博弈」买点，保证当日只允许触发一次
+            _only = dict(_buys[0])
+            _only["low_bet"] = True
+            band = [s for s in band if str(s.get("type")) != "buy_point"] + [_only]
+            notes.append("位置感知：低位博弈豁免已解除下跌期封印，买点转为一次【低位博弈】买点（仓位 30%）")
     # ── v7 买点分级上下文 ──
     mode = position_mode(state, session, market_context)
     sess = session_snapshot(session, market_context)
@@ -1339,6 +1760,28 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     kept = []
     for s in band:
         if str(s.get("type")) != "buy_point":
+            kept.append(s)
+            continue
+        # ── v12.6 低位博弈专用通道 ──
+        # 只保留「外围高危静默 / 三态红灯静默 / 最小金额防呆」，绕过与「抓绝对大底」
+        # 冲突的尾盘企稳、防动态追跌、防踏空、跳空门槛及黄灯苛刻条件。
+        if s.get("low_bet"):
+            if ov["enabled"] and ov["block_all_buy"]:
+                why = "低位博弈被外围高危红灯否决：" + ov["reason"]
+                notes.append(why)
+                vetoes.append({"type": "buy_point", "by": "overseas_high", "reason": why})
+                continue
+            if tr["any_red"]:
+                why = "低位博弈被三态红灯否决：" + tr["banner"]["text"]
+                notes.append(why)
+                vetoes.append({"type": "buy_point", "by": "traffic_red", "reason": why})
+                continue
+            chk = min_amount_check(s, cfg)
+            if chk["blocked"]:
+                notes.append("低位博弈最小金额限制：" + chk["reason"])
+                vetoes.append({"type": "buy_point", "by": "min_buy_amount", "reason": chk["reason"]})
+                continue
+            notes.append("位置感知：低位博弈买点已放行（" + str(_lb.get("reason") or "") + "）")
             kept.append(s)
             continue
         # ── v10 P0.3 外围分级联动风控（高危全静默 / 降级苛刻放行 / 忽略不干预） ──
@@ -1589,6 +2032,30 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     # （覆盖 tail_confirm / 窗口 / 闸门等先于 P0.4-G 拦下的路径）
     if cg["blocked"] and any(str(v.get("type")) in ("buy_point", "t_buy") for v in vetoes):
         notes.append(CHASE_LOG + "（" + cg["reason"] + "）")
+    # ── v12.6 位置感知落到每个放行信号（UI / 微信推送 / 仓位精算同源） ──
+    for s in band + out_t:
+        t = str(s.get("type") or "")
+        if t not in ("buy_point", "t_buy"):
+            continue
+        m = dict(s.get("metrics") or {})
+        s["metrics"] = m
+        s["location"] = dict(_loc)
+        if _loc.get("high"):
+            s["location_warn"] = _loc["warn"]
+            m["location_warn"] = _loc["warn"]
+            m["location_factor"] = _loc["amount_factor"]
+            if t == "buy_point":
+                for k in ("suggest_amount", "final_amount", "amount", "actual_amount"):
+                    v = _as_float(m.get(k), 0.0)
+                    if v > 0:
+                        m[k] = round(v * _loc["amount_factor"], 2)
+                notes.append("位置感知：高位区买点金额已强制 × 0.5，推送附高位警告")
+        elif s.get("low_bet"):
+            s["location_tag"] = _loc["location_tag"]
+            m["location_tag"] = _loc["location_tag"]
+            m["location_factor"] = _loc["amount_factor"]
+            m["location_ratio"] = _loc["amount_factor"]
+            s["location_reason"] = str(_lb.get("reason") or "")
     return {"band": band, "t": out_t, "notes": notes, "phase": ph["phase"],
             "phase_reason": ph["reason"], "t_context": t_context,
             "today": today, "sent_today": sorted(sent), "safe_zone": safe_ok,
@@ -1636,6 +2103,14 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                            # ── v12：UI 与实际裁决共用同一份三态结果（防歧义） ──
                            "traffic": tr,
                            "traffic_overall": tr["overall"],
+                           # ── v12.6 位置感知 ──
+                           "location": dict(_loc), "low_bet": dict(_lb),
+                           "location_high": bool(_loc.get("high")),
+                           "location_low": bool(_loc.get("low")),
+                           "location_pct": _loc.get("pct"),
+                           "location_note": _loc.get("note"),
+                           "location_ui_text": _loc.get("ui_text"),
+                           "location_amount_factor": _loc.get("amount_factor"),
                            "traffic_banner": tr["banner"]["text"],
                            "traffic_env_tag": tr["control"]["env_tag"],
                            "traffic_degrade_ok": tr["degrade_ok"],
@@ -1715,7 +2190,7 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
              FUND_VETO_NOTE, DAILY_FILTER_NOTE,
              REGIME_NOTE, STRUCTURE_NOTE, MACRO_NOTE, WINDOW_NOTE, SQUEEZE_NOTE,
              MIN_AMOUNT_NOTE, GAP_NOTE, REVERSAL_NOTE, STOP_CHECK_NOTE, CHASE_GUARD_NOTE,
-             OVERSEAS_NOTE, LIGHT_NOTE,
+             OVERSEAS_NOTE, LIGHT_NOTE, DYNAMIC_NOTE, LOCATION_NOTE,
              "波段窗口 %s-%s；做T首动作 %s-%s；闭环 %s-%s" % (
                  cfg.get("band_signal_open", "10:00"), cfg.get("band_signal_close", "14:50"),
                  cfg.get("t_first_start", "10:00"), cfg.get("t_first_end", "11:30"),

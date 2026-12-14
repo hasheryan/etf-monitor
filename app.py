@@ -146,6 +146,16 @@ box-shadow:0 2px 10px rgba(0,0,0,.22)}
 .master-banner.red{background:linear-gradient(90deg,#C23A32,#8E2622);border:1px solid rgba(255,92,92,.6)}
 .master-banner.yellow{background:linear-gradient(90deg,#B9871F,#876018);border:1px solid rgba(255,201,77,.55)}
 .master-banner.green{background:linear-gradient(90deg,#158A5E,#0E6042);border:1px solid rgba(34,197,139,.55)}
+.light-trans{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:12px;
+padding:6px 12px;margin:0 0 8px;border:1px solid var(--line);border-radius:8px;
+background:var(--panel);color:var(--muted)}
+.light-trans b{color:var(--gold);font-weight:600}
+.light-trans .lt-hint{color:var(--blue);font-weight:600;white-space:nowrap}
+.locline{font-size:12px;color:var(--muted);margin:2px 0 8px;letter-spacing:.3px;
+display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}
+.locline b{font-weight:600;color:var(--gold)}
+.locline.high b{color:var(--red)}.locline.low b{color:var(--green)}
+.locline .lt-note{font-size:11px;color:var(--muted)}
 .ovboard{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 20px;padding:4px 2px 8px;
 font-size:13px;color:var(--muted);line-height:2}
 .ovboard .ov-item{white-space:nowrap}
@@ -551,6 +561,19 @@ ruled = rules.apply_rules(ev["signals"], ev["t_signals"], state, cfg,
                           pnl_pct=pp, market_context=mctx,
                           session={"snap": snap, "minutes": minutes,
                                    "position": pos, "gap": gap})  # 后台计算，前端不展示
+# ── v12.6 位置感知：UI 与微信推送共用同一份减半 / 30% 限仓结果 ──
+# 中位区（含数据不足）amount_factor=1.0，完全不干预原有仓位精算。
+_loc = ruled["market_context"].get("location") or {}
+_loc_bet = ruled["market_context"].get("low_bet") or {}
+_loc_factor = bot.safe_float(_loc.get("amount_factor"), 1.0)
+if 0 < _loc_factor < 1.0:
+    sp = dict(sp)
+    sp["plan"] = bot.apply_location_to_plan(sp["plan"], _loc, cfg)
+    _pol = dict(sp.get("policy") or {})
+    _pol["label"] = ("低位博弈30%" if _loc_bet.get("enabled") else
+                     "高位减半" if _loc.get("high") else _pol.get("label") or "半仓")
+    _pol["ratio"] = _loc_factor
+    sp["policy"] = _pol
 
 st.markdown('<div class="brand"><h1>ETF 智能监控台</h1><span class="sub">%s · %s · @YHX Design</span></div>'
             % (esc(cfg.get("symbol")), esc(cfg.get("symbol_name"))), unsafe_allow_html=True)
@@ -679,6 +702,16 @@ st.markdown('<div class="levels"><div class="level"><div class="k">距止盈线 
             % (tp, tp_price or 0, ("还需 " + fp(to_tp)) if to_tp is not None else "未录入成本",
                sl, sl_price or 0, ("尚有 " + fp(to_sl)) if to_sl is not None else "未录入成本"),
             unsafe_allow_html=True)
+# v12.6 位置感知：第三排基础卡片旁一行小字，边界（数据不足）明示「数据不足，按中位处理」
+_loc_zone = str(_loc.get("zone") or "mid")
+_loc_txt = str(_loc.get("ui_text") or ("当前历史分位：" + rules.LOC_NO_DATA_NOTE))
+_loc_note = ("高位区：买点金额强制 ×0.5，推送附高位警告" if _loc.get("high") else
+             "低位博弈豁免已成立：仓位限制 30%" if _loc_bet.get("enabled") else
+             "低位区：下跌期封印可豁免（跌幅>2% + 尾盘极度缩量）" if _loc.get("low") else
+             "中位区：不做特殊干预，按原有正常逻辑执行")
+st.markdown('<div class="locline %s"><span>📍 <b>%s</b></span>'
+            '<span class="lt-note">%s</span></div>'
+            % (_loc_zone, esc(_loc_txt), esc(_loc_note)), unsafe_allow_html=True)
 
 # ══════════════════════════════════════════════════════════════════════════
 # v12 / 01 行情看板极简重构：三大红绿灯卡片 + 总控横幅 + 外围数据看板
@@ -700,6 +733,15 @@ _lc += '</div>'
 st.markdown(_lc, unsafe_allow_html=True)
 st.markdown('<div class="master-banner %s">%s</div>'
             % (_tr["overall"], esc(_tr["banner"]["text"])), unsafe_allow_html=True)
+# ── v12.5 全天实时动态刷新：每轮重绘都按本轮最新数据重算灯态，并同步状态切换日志 ──
+# 与后台 run_once 共用 bot.sync_macro_light() 与同一份 MACRO_LIGHT_KEY，
+# 页面每 3 秒重绘只在「灯态真正切换」时写一次库，绝不记住早盘的旧红灯。
+_light = bot.sync_macro_light(cfg, store, _tr,
+                              prev=state.get(bot.MACRO_LIGHT_KEY), now=rules.now_cn())
+_lt_log = [str(x) for x in (_light.get("log") or []) if isinstance(x, str)]
+if _lt_log:
+    st.markdown('<div class="light-trans"><span class="lt-hint">🔄 全天动态风控</span>'
+                '<b>%s</b></div>' % esc(_lt_log[-1]), unsafe_allow_html=True)
 
 
 # v12.3：外围涨跌幅一律用字面色值 + 24px + 加粗的 HTML span 渲染。
@@ -808,7 +850,14 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
     _ol = ov.get("live") if isinstance(ov, dict) and isinstance(ov.get("live"), dict) else {}
     _hl = state.get(bot.OVERSEAS_HIGH_KEY) or {}
     _hlocked = bool(isinstance(_hl, dict) and _hl.get("date") == today and _hl.get("triggered"))
-    _tier = rules.overseas_tier(ov if isinstance(ov, dict) else {}, cfg, locked=_hlocked)
+    # v12.4：折叠面板与顶部卡片 / 总控横幅读同一份「极值+共振」裁决结果，
+    # 不再用带 10:00-14:50 时间窗口的 overseas_tier（收盘后一律 off，会与界面脱节）。
+    _cons = (_tr.get("overseas_consensus") if isinstance(_tr, dict) else {}) or {}
+    _cons_lv = str(_cons.get("level") or "green")
+    _cons_label = {"red": "🔴 红灯·极值/共振强制静默",
+                   "yellow": "🟡 黄灯·降级提门槛（苛刻放行）",
+                   "green": "🟢 绿灯·正常放行"}.get(_cons_lv, "—")
+    _cons_reason = str(_cons.get("reason") or "")
     _ost = (_tr.get("overseas_status") if isinstance(_tr, dict) else {}) or {}
     _lsrc = _ol.get("sources") if isinstance(_ol.get("sources"), dict) else {}
     _ovlabels = [("🌍 隔夜 SOX", "sox_pct"), ("🇺🇸 纳指期指", "nq_pct"),
@@ -832,7 +881,13 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
                         '新浪 hq.sinajs.cn 主源 → 腾讯 qt.gtimg.cn 兜底</span>'))
     _ovrows.append(_row("数据自检", '<span class="mini">空 / 0 / 绝对值 &gt; 15% / 格式不符 / 名称含 ETF 一律判失败；'
                         '非交易时段用「现价 vs 昨收」推算最后一笔收盘价，全源失败才显示「获取失败」</span>'))
-    _ovrows.append(_row("外围分级结论", esc(_tier["label"] + " ｜ " + _tier["reason"])))
+    _ovrows.append(_row("外围风控结论（极值+共振）", esc(_cons_label + " ｜ " + _cons_reason)))
+    _ovrows.append(_row("触发来源 / 判定", esc(
+        "、".join(_cons.get("trigger_labels") or []) or "无") + " ｜ " + esc(_cons_label)))
+    if _cons.get("tail_unlocked"):
+        _ovrows.append(_row("尾盘解锁", '<span class="mini">' + esc(
+            str(_cons.get("tail_window") or "14:15-14:50") +
+            " 外围已脱离极值/共振区间，红灯降级为黄灯（苛刻放行）") + '</span>'))
     if _tr.get("overseas_failed"):
         _ovrows.append(_row("获取失败项", '<span class="bad">%s</span>' %
                             esc("、".join(_tr["overseas_failed"]) + " → 数据盲区防守，强制静默（不显示旧缓存数字）")))
@@ -851,11 +906,30 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
         bot.safe_float(cfg.get("market_crash_pct"), -5.0))
     _ovrows.append(_row("宏观与新闻风控", esc(_sent_txt)))
     _ovrows.append(_row("盘前日报 / 阈值", esc(_daily_txt)))
-    _ovrows.append(_row("双刹车状态", esc(
-        "外围高危 / 买入暂停" if _tier["high"] else
+    _ovrows.append(_row("总控联动结论", esc(
+        "外围红灯 / 今日买入信号已暂停" if _cons_lv == "red" else
         "宏观刹车中 / 今日静默全部买入" if macro.get("brake") else
-        "外围降级 / 建仓需极度地量 + 站上VWAP + 主力净流入" if _tier["degrade"] else
+        "外围黄灯 / 建仓需极度地量 + 站上VWAP + 主力净流入" if _cons_lv == "yellow" else
         "未触发 / 买入信号按场景执行")))
+    # v12.5 全天动态刷新：本轮判定依据 + 带时间戳的灯态切换日志（最新在前）
+    _ovrows.append(_row("本轮实时裁决", '<span class="mini">%s ｜ 判定依据 %s ｜ 每轮按最新外围数据重算，'
+                        '不沿用早盘旧红灯；仅数据全盲区才保守沿用上一次红灯</span>'
+                        % (esc(_cons_label),
+                           "实时/收盘价数值" if str(_cons.get("decision_basis") or "live") == "live"
+                           else "数据全盲区")))
+    if _lt_log:
+        _ovrows.append(_row("状态切换日志（时间戳）",
+                            '<span class="mini">' + "<br>".join(esc(x) for x in _lt_log[-8:][::-1])
+                            + '</span>'))
+    else:
+        _ovrows.append(_row("状态切换日志（时间戳）",
+                            '<span class="mini">今日暂无灯态切换；每轮按最新外围数据实时重判</span>'))
+    _ovrows.append(_row("当日高危通知", '<span class="mini">%s</span>' % esc(
+        ("当天曾触发红灯（%s），现已按最新数据动态解锁，通知当天不重复"
+         % str(_hl.get("at") or "")[-8:]) if _hlocked else "当天未触发过外围红灯")))
+    _ovrows.append(_row("位置感知（250日分位）", '<span class="mini">%s ｜ %s ｜ 仓位系数 ×%.1f%s</span>'
+                        % (esc(_loc_txt), esc(_loc_note), _loc_factor,
+                           "（低位博弈当日一次）" if _loc_bet.get("enabled") else "")))
 
     # ── 卡片2：结构计算过程 ──
     _s, _p = sp["support"], sp["plan"]

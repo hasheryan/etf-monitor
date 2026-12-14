@@ -117,7 +117,7 @@ DEFAULTS = {
     # ── v10 外围分级联动风控（全天候动态） ──
     "overseas_enabled": 1,
     "overseas_night_scan_clock": "09:00",    # 每日 9:00 抓隔夜 SOX 常规收盘涨跌幅（当天只刷一次）
-    "overseas_live_ttl_seconds": 60,         # 盘中实时外围数据缓存，避免 3 秒刷新打爆接口
+    "overseas_live_ttl_seconds": 30,         # v12.5：盘中外围缓存缩短到 30 秒，全天动态刷新更实时
     "overseas_market_open": "09:30",
     "overseas_morning_end": "10:00",         # 分级风控起始
     "overseas_intraday_end": "14:50",        # 分级风控结束
@@ -135,6 +135,30 @@ DEFAULTS = {
     "overseas_news_focus_keywords": "半导体设备,晶圆厂,晶圆,国产替代,出口管制,光刻,刻蚀,存储,集成电路,封装,制程,代工,产能,设备,材料,补贴,制裁,关税,费半,SOX,芯片",
     "overseas_news_block_micro": 1,          # 过滤单一个股/微观异动新闻
     "overseas_news_block_clickbait": 1,      # 过滤纯标题党
+    # ── v12.4/12.5 极值 + 共振双轨 / 尾盘解锁 / 全天动态刷新 ──
+    "consensus_extreme_us_pct": -6.0,        # 极值红灯：费半期指/英伟达/隔夜SOX
+    "consensus_extreme_asia_pct": -5.0,      # 极值红灯：日经225/韩国KOSPI
+    "consensus_high_sox_pct": -3.0,          # 共振高危线（≥2 项同时跌破 → 红灯）
+    "consensus_high_nq_pct": -2.0,
+    "consensus_high_nvda_pct": -3.5,
+    "consensus_high_nikkei_pct": -2.5,
+    "consensus_high_kospi_pct": -2.5,
+    "consensus_mid_hi": -5.0,                # 黄灯中等跌幅区间
+    "consensus_mid_lo": -3.0,
+    "consensus_resonance_min": 2,            # 共振最少触发项数
+    "overseas_tail_unlock_enabled": 1,       # 尾盘解锁：红灯脱离极值/共振 → 黄灯苛刻放行
+    "overseas_tail_unlock_open": "14:15",
+    "overseas_tail_unlock_close": "14:50",
+    # ── v12.6 历史分位位置感知 ──
+    "location_enabled": 1,               # 关闭则一律按中位区处理（不干预）
+    "location_window_days": 250,         # 过去 250 个交易日
+    "location_high_pct": 80.0,           # ≥80% → 高位区
+    "location_low_pct": 20.0,            # ≤20% → 低位区
+    "location_high_factor": 0.5,         # 高位区买入金额 × 0.5
+    "location_low_bet_ratio": 0.3,       # 低位博弈仓位限制 30%
+    "location_bet_drop_pct": -2.0,       # 低位博弈：单日跌幅 > 2%
+    "location_bet_tail_open": "14:15",   # 低位博弈尾盘窗口
+    "location_bet_tail_close": "14:50",
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -717,8 +741,8 @@ def _day_em(cfg, limit):
     return bars
 
 
-def fetch_daily(cfg, limit=60):
-    """日K链：腾讯 -> 东方财富 -> akshare。"""
+def fetch_daily(cfg, limit=260):
+    """日K链：腾讯 -> 东方财富 -> akshare。v12.6 默认取 260 根以支撑 250 日历史分位。"""
     code = _code(cfg.get("symbol"))
     try:
         js = _jget("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
@@ -1022,6 +1046,73 @@ def resolve_regime(cfg, bars, store=None, now=None):
     return r
 
 
+# ══════════════════════════════════════════════════════════════════
+# v12.6 基于历史分位的位置感知（Location Awareness）
+#   取过去 250 个交易日的收盘价，算「低于当前价的收盘价占比」= 当前历史分位。
+#   数据不足 250 根 → available=False，规则层按中位区处理并显示「数据不足，按中位处理」。
+# ══════════════════════════════════════════════════════════════════
+LOC_WINDOW_DAYS = 250
+
+
+def price_percentile(bars, price, cfg=None, window=None):
+    """当前价在过去 N 个交易日收盘价序列中的百分位（纯计算、不联网）。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    w = max(2, int(safe_float(window or cfg.get("location_window_days", LOC_WINDOW_DAYS),
+                              LOC_WINDOW_DAYS)))
+    closes = []
+    for b in (bars or []):
+        if isinstance(b, dict):
+            c = safe_float(b.get("close"))
+            if c > 0:
+                closes.append(c)
+    closes = closes[-w:]
+    price = safe_float(price)
+    if price <= 0 or len(closes) < w:
+        return {"available": False, "pct": None, "zone": "mid", "label": "中位",
+                "note": rules.LOC_NO_DATA_NOTE, "bars": len(closes), "window": w,
+                "below": 0, "high": False, "low": False, "price": price}
+    below = sum(1 for c in closes if c < price)
+    pct = round(below * 100.0 / len(closes), 1)
+    hi = float(safe_float(cfg.get("location_high_pct", rules.LOC_HIGH_PCT), rules.LOC_HIGH_PCT))
+    lo = float(safe_float(cfg.get("location_low_pct", rules.LOC_LOW_PCT), rules.LOC_LOW_PCT))
+    zone = "high" if pct >= hi else "low" if pct <= lo else "mid"
+    return {"available": True, "pct": pct, "zone": zone,
+            "label": {"high": "高位", "mid": "中位", "low": "低位"}[zone],
+            "note": "", "bars": len(closes), "window": w, "below": below,
+            "high": zone == "high", "low": zone == "low", "price": price}
+
+
+def apply_location_to_plan(plan, loc, cfg=None):
+    """把位置感知裁决落到仓位精算结果（UI 与微信推送共用同一份减半/限仓结果）。"""
+    out = dict(plan or {})
+    loc = loc if isinstance(loc, dict) else {}
+    factor = safe_float(loc.get("amount_factor"), 1.0)
+    if not out.get("valid") or factor >= 1.0 or factor <= 0:
+        return out
+    price, amt = safe_float(out.get("price")), safe_float(out.get("suggest_amount"))
+    if price <= 0 or amt <= 0:
+        return out
+    na = round(amt * factor, 2)
+    qty = int(math.floor(na / (price * 100))) * 100
+    out["location_factor"] = factor
+    out["location_original_amount"] = amt
+    out["suggest_amount"] = na
+    out["final_amount"] = na
+    out["suggest_qty"] = qty
+    out["actual_amount"] = round(qty * price, 2)
+    out["actual_max_loss"] = round(qty * (price - safe_float(out.get("abs_stop"))), 2)
+    out["valid"] = qty >= 100
+    out["silent"] = qty < 100
+    if qty < 100:
+        out["reason"] = ("位置感知：金额 × %.1f 后 %s 元按整手折算不足 100 份，建议不建仓"
+                         % (factor, fmt_money(na)))
+    else:
+        out["reason"] = (str(out.get("reason") or "") +
+                         "；【位置感知】金额 × %.1f = %s 元（折 %s 份）"
+                         % (factor, fmt_money(na), format(qty, ",")))
+    return out
+
+
 def build_market_context(cfg, snap=None, bars=None, fundflow=None, vwap=None):
     """组装方向闸门上下文，供 signal_rules.apply_rules 做最终否决。
 
@@ -1086,7 +1177,11 @@ def build_market_context(cfg, snap=None, bars=None, fundflow=None, vwap=None):
                       "日内不做多" if daily_down else "方向未向下"))
     else:
         notes.append("日线：昨日均价不可得，方向过滤跳过（不额外否决）")
+    # ── v12.6 位置感知：250 日历史分位 + 当日涨跌幅（供低位博弈豁免） ──
+    loc = price_percentile(bars, price, cfg)
+    loc["day_pct"] = safe_float((snap or {}).get("pct"))
     return {
+        "location": loc,
         "fundflow": ff, "fundflow_veto": veto,
         "fundflow_veto_reason": veto_reason,
         "fundflow_veto_threshold": thr,
@@ -1572,6 +1667,9 @@ POS_WORDS = {"突破": 1.8, "创新高": 1.8, "超预期": 1.8, "大涨": 1.8, "
 OVERSEAS_KEY = "overseas_market"
 OVERSEAS_HIGH_KEY = "overseas_high_lock"
 OVERSEAS_HIGH_TYPE = "overseas_high_notice"
+# v12.5 全天动态风控状态 + 带时间戳的状态切换日志（Supabase KV / 本地 JSON）
+MACRO_LIGHT_KEY = "macro_light_state"
+MACRO_LIGHT_LOG_MAX = 40
 
 
 OV_CORE_KEYS = ("nikkei_pct", "kospi_pct", "nq_pct", "nvda_pct", "ndx_pct")
@@ -1778,7 +1876,14 @@ def overseas_volume_shrink(cfg, snap, bars, minutes, now=None):
 
 
 def apply_overseas_high(cfg, store, ov, now, guard=None):
-    """高危级别：当天首次触发即锁定，并推送一次纯事实通知（不含主观盯盘建议）。"""
+    """v12.5 高危状态「全天动态刷新」：每轮按本轮最新外围数据重算，绝不死锁。
+
+    OVERSEAS_HIGH_KEY 现在只承担两件事：
+      ① 当日「真实跌幅红灯」微信纯事实通知去重（当天最多推一次）；
+      ② 数据全盲区时保守沿用上一轮红灯（防瞎眼交易），数据恢复即刻重判。
+    红灯判定改用与时间窗口解耦的 overseas_consensus()（极值 + 共振），
+    不再使用带 10:00-14:50 窗口的 overseas_tier() 的 high 作为锁定依据。
+    """
     now = now or now_cn()
     ov = dict(ov or {})
     today = rules.today_key(now)
@@ -1786,21 +1891,76 @@ def apply_overseas_high(cfg, store, ov, now, guard=None):
         prev = store.get(OVERSEAS_HIGH_KEY, {}) or {}
     except Exception:
         prev = {}
-    locked = isinstance(prev, dict) and prev.get("date") == today and bool(prev.get("triggered"))
-    tier = rules.overseas_tier(ov, cfg, now=now, locked=locked)
-    fired = False
-    if tier["high"] and not locked:
+    prev = prev if isinstance(prev, dict) else {}
+    triggered = bool(prev.get("date") == today and prev.get("triggered"))
+    fstat = ov.get("fetch_status") if isinstance(ov.get("fetch_status"), dict) else {}
+    if not fstat:
+        live0 = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+        fstat = live0.get("fetch_status") if isinstance(live0.get("fetch_status"), dict) else {}
+    cons = rules.overseas_consensus(ov, cfg, fstat=fstat, locked=False, now=now)
+    # 只有「本轮有有效数据且真实跌幅触发红灯」才算当天首次触发，避免盲区误推送
+    red_now = bool(cons["red"] and cons["data_ok"] and
+                   any(("极值触发" in str(h) or "共振下跌" in str(h)) for h in cons["red_hits"]))
+    fired = bool(red_now and not triggered)
+    tier = rules.overseas_tier(ov, cfg, now=now, locked=False)  # 兼容字段 / 微信正文，不参与锁定
+    payload = {"date": today, "triggered": bool(triggered or red_now),
+               "level": cons["level"], "at": iso_cn(now),
+               "reasons": cons["hits"], "reason": cons["reason"]}
+    try:
+        store.set(OVERSEAS_HIGH_KEY, payload)
+    except Exception as e:
+        LOG.warning("外围高危状态落库失败（本轮仍可用）：%s", str(e)[:120])
+    # 语义已变：True 仅代表「当天曾触发过红灯」，规则层只在数据全盲区时沿用，不是当日死锁
+    ov["high_locked"] = bool(payload["triggered"])
+    ov["overseas_level"] = cons["level"]
+    ov["overseas_reasons"] = cons["hits"]
+    return ov, {"fired": fired, "locked": ov["high_locked"], "tier": tier,
+                "consensus": cons}
+
+
+def sync_macro_light(cfg, store, traffic, prev=None, now=None):
+    """v12.5 全天实时动态刷新：对比上一轮与「本轮」卡片1 灯态，切换即写时间戳日志。
+
+    只在状态变化 / 首次 / 跨天时写库，页面每 3 秒重绘也不会反复打 Supabase；
+    日志按天分组（跨天自动清空），最多保留 MACRO_LIGHT_LOG_MAX 行。
+    纯状态同步，不产生任何「记住旧红灯」的锁定：裁决由 traffic_lights() 每轮重算。
+    """
+    now = now or now_cn()
+    today = rules.today_key(now)
+    tr = traffic if isinstance(traffic, dict) else {}
+    card1 = tr.get("card1") if isinstance(tr.get("card1"), dict) else {}
+    cur = str(card1.get("level") or rules.LIGHT_GREEN)
+    if cur not in rules.LIGHT_RANK:
+        cur = rules.LIGHT_GREEN
+    cons = tr.get("overseas_consensus") if isinstance(tr.get("overseas_consensus"), dict) else {}
+    reason = str(cons.get("reason") or card1.get("reason") or "")
+    if prev is None:
         try:
-            store.set(OVERSEAS_HIGH_KEY, {"date": today, "triggered": True,
-                                          "at": iso_cn(now), "reasons": tier["reasons"],
-                                          "reason": tier["reason"]})
-            locked, fired = True, True
+            prev = store.get(MACRO_LIGHT_KEY, {}) or {}
+        except Exception:
+            prev = {}
+    prev = prev if isinstance(prev, dict) else {}
+    same_day = bool(prev.get("date") == today)
+    prev_level = str(prev.get("level") or "") if same_day else ""
+    log = [str(x) for x in (prev.get("log") or []) if isinstance(x, str)] if same_day else []
+    line = rules.light_transition_text(prev_level, cur, now=now, reason=reason) if prev_level else ""
+    changed = bool(line)
+    if changed:
+        log.append(line)
+    log = log[-MACRO_LIGHT_LOG_MAX:]
+    need_write = bool(changed or not same_day or not prev)
+    if need_write:
+        payload = {"date": today, "level": cur, "at": iso_cn(now),
+                   "reason": reason, "log": log}
+        try:
+            store.set(MACRO_LIGHT_KEY, payload)
         except Exception as e:
-            LOG.warning("外围高危锁定落库失败：%s", str(e)[:120])
-    ov["high_locked"] = bool(locked)
-    ov["overseas_level"] = tier["level"]
-    ov["overseas_reasons"] = tier["reasons"]
-    return ov, {"fired": fired, "locked": locked, "tier": tier}
+            LOG.warning("风控状态日志落库失败（本轮仍可用）：%s", str(e)[:120])
+    else:
+        payload = dict(prev)
+        payload["log"] = log
+    return {"changed": changed, "from": prev_level, "to": cur, "line": line,
+            "level": cur, "at": iso_cn(now), "log": log, "state": payload}
 
 
 def render_overseas_high(cfg, ov, tier, now=None):
@@ -2861,6 +3021,10 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
     rev_tag = str(metrics.get("reversal_tag") or "")
     if rev_tag and rev_tag not in tag:
         tag += rev_tag
+    # v12.6 位置感知：低位博弈「推送标签改为」指定文案；高位警告在正文附带
+    loc_tag = str(metrics.get("location_tag") or "")
+    if loc_tag:
+        tag = loc_tag
     title = "%s%s%s（%s）" % (prefix, tag, label, iso_cn())
     price, pct = safe_float(snap.get("price")), safe_float(snap.get("pct"))
     w = safe_float(metrics.get("vwap")) or safe_float(snap.get("vwap")) or price
@@ -2885,6 +3049,12 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
          (_p(_ol.get("nikkei_pct")), _p(_ol.get("kospi_pct")), _p(_ol.get("hynix_pct"))),
          "- 🌙 隔夜 SOX 收盘 %s" % _p(_on.get("sox_pct")), "",
          "📰 **辅助**：费半涨跌 %s。[%s]" % (fmt_pct(sox) if sox is not None else "—", nt)]
+    # ── v12.6 位置感知：高位区微信推送必须附带警告 ──
+    if str(metrics.get("location_warn") or ""):
+        L += ["", "⚠️ " + str(metrics["location_warn"]),
+              "📍 位置感知：%s；建议买入金额已强制 × %.1f（仓位减半）。"
+              % (str(metrics.get("location_ui_text") or "历史高位区"),
+                 safe_float(metrics.get("location_factor"), 0.5))]
     # ── v10：降级放行标签（逆势独立三条件已满足） ──
     if str(metrics.get("overseas_tag") or ""):
         L += ["", "🌍 " + str(metrics["overseas_tag"]) +
@@ -3127,6 +3297,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         res["overseas"] = {"level": ohigh["tier"]["level"], "label": ohigh["tier"]["label"],
                            "reason": ohigh["tier"]["reason"], "high": ohigh["tier"]["high"],
                            "degrade": ohigh["tier"]["degrade"], "locked": ohigh["locked"],
+                           "consensus_level": ohigh["consensus"]["level"],
+                           "consensus_reason": ohigh["consensus"]["reason"],
                            "night": ov.get("night") or {}, "live": ov.get("live") or {},
                            "vol": ovvol}
         res["macro"] = {"score": macro.get("score"), "engine": macro.get("engine"),
@@ -3210,6 +3382,21 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                               pnl_pct=ev["pnl"].get("pnl_pct"), now=now, market_context=mctx,
                               session={"snap": snap, "minutes": minutes,
                                        "position": pos, "gap": gap})
+        # v12.5 全天动态刷新：后台每轮也同步一次风控状态，云端休眠 / 无人访问页面时
+        # 状态切换日志同样不丢；与 app.py 每 3 秒重绘共用同一个裁决与同一份日志键。
+        _light = sync_macro_light(cfg, store, r["market_context"].get("traffic"), now=now)
+        res["macro_light"] = {"level": _light["level"], "changed": _light["changed"],
+                              "line": _light["line"]}
+        # v12.6：位置感知裁决回传后台结果，便于日志/自省与前端同一份口径核对
+        _lo = r["market_context"].get("location") or {}
+        _lb2 = r["market_context"].get("low_bet") or {}
+        res["location"] = {"pct": _lo.get("pct"), "zone": _lo.get("zone"),
+                           "label": _lo.get("label"), "ui_text": _lo.get("ui_text"),
+                           "note": _lo.get("note"), "amount_factor": _lo.get("amount_factor"),
+                           "high": bool(_lo.get("high")), "low": bool(_lo.get("low")),
+                           "mid": bool(_lo.get("mid")), "low_bet": bool(_lb2.get("enabled"))}
+        if _light["changed"]:
+            res["messages"].append("风控状态切换：" + _light["line"])
         res["notes"] = ev["notes"] + snotes + r["notes"]
         res["phase"], res["safe_zone"], res["vetoes"] = r["phase"], r["safe_zone"], r.get("vetoes", [])
         # v9.1：规则层防追跌静默也写进后台日志（notes 会随 last_check 落库）
@@ -3219,7 +3406,10 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         for s in r["band"] + r["t"]:
             t = str(s.get("type") or "")
             is_t = t in rules.T_SIGNALS
-            tk, why = (g.try_acquire_daily(t) if is_t else g.try_acquire(t))
+            # v12.6 低位博弈：当日仅允许触发一次（专用 daily 锁）
+            _low_bet = bool(s.get("low_bet"))
+            tk, why = (g.try_acquire_daily("low_bet") if _low_bet else
+                       (g.try_acquire_daily(t) if is_t else g.try_acquire(t)))
             if not tk:
                 res["messages"].append("%s 跳过：%s" % (t, why))
                 continue
@@ -3239,8 +3429,20 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                     met.update({k: v for k, v in sp["support"].items()
                                 if k in ("today_low", "prev_low", "support", "abs_stop", "tick", "ticks")})
                     met.update(sp["plan"])
+                    # ── v12.6 位置感知：与 app.py UI 共用同一份减半 / 30% 限仓结果 ──
+                    _loc = r["market_context"].get("location") or {}
+                    met = apply_location_to_plan(met, _loc, cfg)
+                    if str(_loc.get("ui_text") or ""):
+                        met["location_ui_text"] = _loc["ui_text"]
+                    if s.get("location_warn"):
+                        met["location_warn"] = s["location_warn"]
+                        met["location_factor"] = _loc.get("amount_factor")
+                    if s.get("location_tag"):
+                        met["location_tag"] = s["location_tag"]
                     met["title_tag"] = sp.get("title_tag") or ""
-                    met["exhaustion_reason"] = sp.get("exhaustion_reason") or ""
+                    met["exhaustion_reason"] = (str(s.get("location_reason") or
+                        "历史低位博弈豁免：下跌期封印已临时解除，仓位限制 30%")
+                        if s.get("location_tag") else sp.get("exhaustion_reason") or "")
                     met["regime"] = reg.get("label") or "震荡期"
                     # ── v9 P0.4-F 结构防线最终校验：绝对止损线必须严格小于现价 ──
                     _px = safe_float(snap.get("price"))
@@ -3257,7 +3459,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                         _chase = sp["support"].get("chase") or {}
                         if _chase.get("blocked"):
                             res["notes"].append(CHASE_LOG + "｜" + str(_chase.get("reason") or ""))
-                        (g.release_daily if is_t else g.release)(t, tk)
+                        (g.release_daily if (is_t or _low_bet) else g.release)(
+                            "low_bet" if _low_bet else t, tk)
                         continue
             # ── v10：外围降级放行标签（标题 + 正文同步） ──
             if s.get("overseas_tag"):
@@ -3267,7 +3470,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
             extra = {"time": now.strftime("%H:%M"), "price": snap.get("price"),
                      "qty": int(safe_float(met.get("suggest_qty"))), "type": t}
             if push(cfg, title, desp):
-                (g.mark_daily_sent if is_t else g.mark_sent)(t, tk, extra)
+                (g.mark_daily_sent if (is_t or _low_bet) else g.mark_sent)(
+                    "low_bet" if _low_bet else t, tk, extra)
                 rules.record_signal(state, t, now=now, extra=extra)
                 store.set("signal_log", state.get("signal_log", []))
                 store.set("t_session:" + r["today"], state.get("t_session:" + r["today"], {}))
@@ -3284,7 +3488,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                     store.set(STRUCTURE_KEY, struct)
                 res["signals"].append({"type": t, "pushed": True})
             else:
-                (g.release_daily if is_t else g.release)(t, tk)
+                (g.release_daily if (is_t or _low_bet) else g.release)(
+                    "low_bet" if _low_bet else t, tk)
                 res["signals"].append({"type": t, "pushed": False})
                 res["messages"].append(t + " 推送失败，锁已释放，下轮重试")
         store.set("heartbeat", {"at": iso_cn(now), "reason": "巡检完成", "trigger": trigger})
