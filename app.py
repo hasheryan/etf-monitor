@@ -505,6 +505,9 @@ def _market(symbol):
     aux = safe(bot.fetch_aux, c) or {"sox_change": None, "news": [], "stale": True}
     ff = safe(bot.fetch_fundflow, c) or {"available": False, "main_net": None,
                                         "main_net_daily": None, "reason": "资金流接口异常"}
+    # v12.8：60 日动态阈值（按天缓存，页面重绘不打爆接口）
+    ff = bot.attach_fund_history(
+        ff, safe(bot.fetch_fund_history, c, bot.StateStore(c)) or {}, c)
     ov = safe(bot.fetch_overseas, c) or {}
     return snap, minutes, bars, aux, ff, ov
 
@@ -805,19 +808,22 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
     _main_net = bot._num(ff.get("main_net"))
     _fund_closed = bool(ff.get("closed")) or str(ff.get("market_phase") or "") in (
         "closed", "offday", "preopen", "lunch")
+    _rt = bot.safe_float(ff.get("fund_red_threshold"), 0)
+    _yt = bot.safe_float(ff.get("fund_yellow_threshold"), 0)
+    _thr_line = ("当前红灯阈值：%.2f亿 | 黄灯阈值：%.2f亿（60日日均净流出额 %.2f亿 ×250%%/×150%%）"
+                 % (_rt / 1e8, _yt / 1e8, bot.safe_float(ff.get("hist_avg_outflow"), 0) / 1e8)
+                 if _rt > 0 else "动态阈值不可得（60日历史缺失）→ 已降级黄灯")
     if not ff.get("available") or _main_net is None:
-        if _fund_closed:
-            fund_txt = ("已收盘 / 非交易时段：接口按时段正常关闭，"
-                        "非盘中数据盲区（不触发强制静默）")
-        else:
-            fund_txt = "盘中资金流不可用 → 数据盲区防守，强制红灯静默"
+        fund_txt = ("主力数据缺失 / 非交易时段 → 卡片降级黄灯，不静默；"
+                    "需极度缩量 + 结构脱离今日前低才可交易 · " + _thr_line)
     else:
         _thr = bot.safe_float(cfg.get("fundflow_veto_outflow"), 150000000.0)
-        fund_txt = "主力净额 %s%s 元 · %s · 否决线 流出>%s 且破VWAP(%.4f) · %s" % (
+        fund_txt = "主力净额 %s%s 元 · %s · 否决线 流出>%s 且破VWAP(%.4f) · %s · %s" % (
             "+" if _main_net > 0 else "", fm(_main_net),
             str(ff.get("scope") or "东方财富"), fm(_thr), vwap,
             "双条件成立，否决买点" if mctx.get("fundflow_veto") else
-            ("价格强硬站上 VWAP，放行" if _main_net < -_thr else "未达否决线，放行"))
+            ("价格强硬站上 VWAP，放行" if _main_net < -_thr else "未达否决线，放行"),
+            _thr_line)
     if mctx.get("prev_avg"):
         daily_txt = "昨均价 %.4f / 现价 %s · %s · 资金%s" % (
             mctx["prev_avg"], ("%.4f" % price) if price else "—",
@@ -829,6 +835,7 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
                    or (reg.get("allow_buy") is False and not ex.get("enabled")))
     _frows = [
         _row("资金流否决器（东方财富）", esc(fund_txt)),
+        _row("主力资金动态阈值（60日分位口径）", esc(_thr_line)),
         _row("日线方向过滤", esc(daily_txt)),
         _row("方向闸门结论",
              '<span class="ok">买点 / 低吸放行</span>' if gate_ok else
@@ -930,6 +937,36 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
     _ovrows.append(_row("位置感知（250日分位）", '<span class="mini">%s ｜ %s ｜ 仓位系数 ×%.1f%s</span>'
                         % (esc(_loc_txt), esc(_loc_note), _loc_factor,
                            "（低位博弈当日一次）" if _loc_bet.get("enabled") else "")))
+    # ── v12.7 微信推送极端精简：额度 / 白名单 / 连续失败计数（仅 UI 展示） ──
+    _budget = bot.push_budget_state(store, cfg, rules.now_cn())
+    _plimit = int(bot.safe_float(cfg.get("push_daily_limit"), 5))
+    _ovrows.append(_row("微信推送额度（精简模式）",
+                        '<span class="mini">今日已发 %d/%d 条 ｜ 30 分钟冷却 ｜ 额度用尽后仅止损类可发</span>'
+                        % (_budget["count"], _plimit)))
+    _ovrows.append(_row("推送白名单 / 取消项", '<span class="mini">%s</span>' % esc(bot.PUSH_NOTE)))
+    _pitems = _budget.get("items") or []
+    _ovrows.append(_row("最近推送明细", '<span class="mini">%s</span>' % esc(
+        "；".join("[%s] %s" % (x.get("time"), x.get("label")) for x in _pitems[-6:])
+        or "今日尚无微信推送")))
+    _blind = store.get(bot.PUSH_BLIND_KEY, {}) or {}
+    _ovrows.append(_row("接口连续失败计数", '<span class="mini">%d / %d 次（连续达阈值才发盲区告警）</span>'
+                        % (int(bot.safe_float(_blind.get("streak"), 0)),
+                           int(bot.safe_float(cfg.get("push_blind_fail_threshold"), 3)))))
+    # v12.7 被取消推送的提醒：数据源降级 / 盘前宏观日报 / 新闻情绪扫描，全部改为 UI 展示
+    _deglog = store.get(bot.SOURCE_DEGRADED_LOG_KEY, {}) or {}
+    if _deglog.get("active"):
+        _ovrows.append(_row("数据源降级（仅 UI）", '<span class="mini">腾讯主源失败，已切换 %s ｜ %s</span>'
+                            % (esc(str(_deglog.get("active") or "")),
+                               esc(str(_deglog.get("at") or "")))))
+    _daily = store.get(bot.MACRO_DAILY_KEY, {}) or {}
+    if _daily.get("ui_only"):
+        _ovrows.append(_row("盘前宏观日报（仅 UI）", '<span class="mini">%s 生成 ｜ 情绪评分 %s ｜ 已取消微信推送</span>'
+                            % (esc(str(_daily.get("at") or "")),
+                               esc(str(_daily.get("score") if _daily.get("score") is not None else "—")))))
+    _ovrows.append(_row("新闻情绪扫描结果（仅 UI）",
+                        '<span class="mini">%s ｜ 刹车 %s ｜ 已取消微信推送</span>'
+                        % (esc(str((macro or {}).get("scan_reason") or (macro or {}).get("reason") or "本轮无重大利空")),
+                           "已触发" if (macro or {}).get("brake") else "未触发")))
 
     # ── 卡片2：结构计算过程 ──
     _s, _p = sp["support"], sp["plan"]

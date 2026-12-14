@@ -139,17 +139,23 @@ DYNAMIC_NOTE = (
     "盘中再度恶化跌破阈值 → 绿/黄→红并立即掐断全部买入信号。仅「连最后收盘价都拿不到」的"
     "数据全盲区才保守沿用上一次红灯（防瞎眼交易），数据恢复即刻重新裁决。"
     "每次状态切换写入一行 [HH:MM] 时间戳日志，UI 总控横幅下方与折叠面板均可查。")
-# 卡片2「主力资金」科学阈值（单位：元）
-FUND_LIGHT_RED_OUTFLOW = 300000000.0      # 净流出 > 3.0 亿 且 破 VWAP → 红灯
-FUND_LIGHT_YELLOW_OUTFLOW = 100000000.0   # 净流出 1.0 - 3.0 亿 且 破 VWAP → 黄灯
+# 卡片2「主力资金」v12.8 动态阈值：60 日日均净流出额 × 倍数（旧固定金额仅作兼容常量）
+FUND_LIGHT_RED_OUTFLOW = 300000000.0      # 旧版固定 3.0 亿（v12.8 起不再参与判定）
+FUND_LIGHT_YELLOW_OUTFLOW = 100000000.0   # 旧版固定 1.0 亿（v12.8 起不再参与判定）
+FUND_HIST_RED_MULT = 2.5                  # 红灯：日均净流出额 × 250% 且破 VWAP
+FUND_HIST_YELLOW_MULT = 1.5               # 黄灯：日均净流出额 × 150% 且破 VWAP
+FUND_DEGRADE_MSG = "主力数据缺失，转为数据盲区防守，需极度缩量才可交易"
+FUND_HIST_MISSING = ("60日资金流历史不可得，无法计算动态阈值，"
+                     "保守降级黄灯（需极度缩量 + 结构脱离今日前低才可交易）")
 # 卡片1「国内新闻情绪」阈值
 SENT_LIGHT_RED = -0.8                     # 情绪 < -0.8 → 红灯
 SENT_LIGHT_YELLOW = -0.5                  # -0.8 ~ -0.5 → 黄灯
 BANNER_RED = "🚫 今日买入信号已暂停（含建仓与正T低吸）"
 BANNER_YELLOW = "⚠️ 风控承压：仅允许极度缩量的独立/做T信号"
 BANNER_GREEN = "✅ 环境安全：早盘留意做T信号，尾盘留意建仓信号"
-# v12.2 数据盲区防守（防瞎眼交易）：核心数据获取失败一律强制红灯，
-# 绝不「降级防守」、绝不绿灯放行、绝不透出旧缓存数字。
+# v12.2 数据盲区防守：仅【外围】接口失败仍强制红灯（防瞎眼交易）；
+# v12.8 起【主力资金】获取失败改为降级黄灯 + 苛刻条件，不再红灯静默。
+# 以下两个常量仅为兼容旧断言保留，已不参与主力资金卡片判定。
 DATA_BLIND_MSG = "数据获取失败，强制静默"
 DATA_BLIND_OV = "外围数据获取失败（%s）→ 数据盲区防守，" + DATA_BLIND_MSG
 DATA_BLIND_FUND = "主力资金数据获取失败 / 显示「不可用」→ 数据盲区防守，" + DATA_BLIND_MSG
@@ -187,8 +193,10 @@ LIGHT_NOTE = (
     "叠加国内新闻情绪 < -0.8 红灯；仅 1 项共振触发或费半中等跌幅或情绪 -0.8~-0.5 黄灯。"
     "判定只看涨跌幅数据（含最后收盘价 last_close），收盘后/盘前同样生效，不再受时间窗口误伤；"
     "只有连最后收盘价都拿不到的 failed 项才走数据盲区防守（强制红灯）。"
-    "【主力资金】净流出 >3.0亿 且破 VWAP 红灯、1.0~3.0亿 且破 VWAP 黄灯（须极度缩量）、"
-    "流出 <1.0亿 或净流入 绿灯；盘中数据盲区红灯，但收盘后/非交易日接口按时段关闭不红灯。"
+    "【主力资金 v12.8】每日取过去60个交易日主力净额的绝对值求日均净流出额："
+    "当日实时净流出 > 日均×250% 且破 VWAP 红灯、> 日均×150% 且破 VWAP 黄灯（须极度缩量+结构脱离今日前低）、"
+    "未达黄灯线或净流入 绿灯；数据获取失败/显示不可用/非交易时段一律降级【黄灯】，"
+    "严禁红灯静默（不再使用 1.0亿/3.0亿 固定阈值），卡片下方动态展示当前红/黄灯阈值数字。"
     "【结构防跌】仅红绿两态，创新低或距今低反弹 <0.5% 为红灯，VWAP 仅作展示不参与判定。"
     "任一红灯静默全部空仓建仓与正T低吸（反T高抛卖出不受限）；仅黄灯时建仓需极度苛刻、"
     "做T正常执行但推送附【环境承压】；全绿按早盘做T / 尾盘建仓时间铁律执行。")
@@ -686,10 +694,12 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         外围降级区间或情绪 -0.8~-0.5 → 黄；其余绿。
         v12.2：外围数据获取失败（fetch_status=failed）→ 强制红灯「数据盲区防守」，
         绝不降级防守、绝不透出旧缓存数字。
-    卡片2 主力资金（红/黄/绿）：净流出 >3.0亿 且破 VWAP → 红；
-        1.0~3.0亿 且破 VWAP → 黄；流出 <1.0亿 / 净流入 / 未破 VWAP → 绿。
-        v12.2：盘中资金流获取失败 / 显示「不可用」→ 强制红灯「数据盲区防守」。
-        v12.3：收盘后 / 非交易日经数据层确认接口按时段关闭 → 绿灯 + 明示原因，不盲目红灯。
+    卡片2 主力资金（红/黄/绿，v12.8 动态阈值）：
+        基数 = 过去 60 个交易日主力净额绝对值的日均净流出额；
+        红灯 = 当日净流出 > 基数×250% 且破 VWAP；黄灯 = > 基数×150% 且破 VWAP；其余绿灯。
+        数据失败 / 显示「不可用」/ 非交易时段 → 一律降级黄灯，严禁红灯静默；
+        黄灯苛刻条件 = 极度缩量（<20日均量40%）+ 结构脱离今日前低，满足才允许发买点。
+        卡片 lines 动态展示「当前红灯阈值：X.XX亿 | 黄灯阈值：X.XX亿」。
     卡片3 结构防跌（仅红/绿，严禁黄灯）：创新低或距今低反弹 <0.5% → 红；
         反弹 >0.5% → 绿；数据不可得跳过拦截（不误杀）。VWAP 仅作展示，不参与灯态判定。
     """
@@ -779,50 +789,56 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         c1_lines.append(DATA_BLIND_MSG + "：" + "、".join(failed_labels)
                         + " 获取失败（不显示旧缓存数字）")
 
-    # ── 卡片2：主力资金（阈值科学化） ──
+    # ── 卡片2：主力资金（v12.8 失败降级黄灯 + 60 日动态阈值） ──
     net = ff.get("main_net")
     net = _as_float(net) if isinstance(net, (int, float)) and net == net else None
-    f_red_thr = abs(_as_float(cfg.get("light_fund_red_outflow", FUND_LIGHT_RED_OUTFLOW),
-                              FUND_LIGHT_RED_OUTFLOW))
-    f_yel_thr = abs(_as_float(cfg.get("light_fund_yellow_outflow", FUND_LIGHT_YELLOW_OUTFLOW),
-                              FUND_LIGHT_YELLOW_OUTFLOW))
-    c2_red, c2_yel = [], []
-    # v12.2 防瞎眼交易：盘中资金流获取失败 → 强制红灯。
-    # v12.3：收盘后 / 非交易日 fetch_fundflow() 会先确认接口是否按时段关闭，并写入
-    # closed / market_phase；这类「正常关闭」不是数据盲区，绝不盲目红灯（否则天天误封）。
-    # 规则层只读数据层契约字段，不自行猜时间，避免测试桩 / 时钟差异造成误判。
+    red_m = _as_float(cfg.get("fund_hist_red_multiple", FUND_HIST_RED_MULT), FUND_HIST_RED_MULT)
+    yel_m = _as_float(cfg.get("fund_hist_yellow_multiple", FUND_HIST_YELLOW_MULT), FUND_HIST_YELLOW_MULT)
+    hist_avg = _as_float(ff.get("hist_avg_outflow"), 0)
+    hist_ok = bool(ff.get("hist_available")) and hist_avg > 0
+    if not hist_ok:
+        # 历史接口抽风 / 纯规则调用：用兜底日均基数，阈值仍按倍数动态得出
+        hist_avg = abs(_as_float(cfg.get("fund_hist_fallback_avg", 120000000.0), 120000000.0))
+        hist_ok = hist_avg > 0
+    f_red_thr = _as_float(ff.get("fund_red_threshold"), hist_avg * red_m) if hist_ok else None
+    f_yel_thr = _as_float(ff.get("fund_yellow_threshold"), hist_avg * yel_m) if hist_ok else None
+    # 一、数据获取失败 / 显示「不可用」/ 非交易时段：一律降级【黄灯】，严禁红灯静默
     fund_unavailable = bool(ff) and (ff.get("available") is False or net is None)
     fund_closed = bool(ff) and (
         ff.get("closed") is True or
         str(ff.get("market_phase") or "") in ("closed", "offday", "preopen", "lunch"))
     fund_blind = fund_unavailable and not fund_closed
-    if fund_blind:
-        c2_red.append(DATA_BLIND_FUND)
-    elif fund_closed and fund_unavailable:
-        pass  # 盘后接口正常关闭：不红灯、不静默，理由在 c2_reason 明确写出
-    elif net is not None:
-        outflow = -net
-        if outflow > f_red_thr and below_vwap:
-            c2_red.append("主力净流出 %.2f 亿 > %.1f 亿 且现价跌破 VWAP（坚决出逃）"
-                          % (outflow / 1e8, f_red_thr / 1e8))
-        elif f_yel_thr <= outflow <= f_red_thr and below_vwap:
-            c2_yel.append("主力净流出 %.2f 亿（1.0~3.0 亿）且跌破 VWAP（洗盘分歧）"
-                          % (outflow / 1e8))
+    fund_degrade = fund_unavailable or fund_closed or not hist_ok
+    c2_red, c2_yel = [], []
+    outflow = -net if net is not None else None
+    if fund_degrade:
+        c2_yel.append(FUND_DEGRADE_MSG if (fund_unavailable or fund_closed) else FUND_HIST_MISSING)
+    # 二、动态分位阈值：红灯 > 日均×250% 且破 VWAP；黄灯 > 日均×150% 且破 VWAP；其余绿灯
+    elif outflow is not None and f_red_thr and outflow > f_red_thr and below_vwap:
+        c2_red.append("当日实时净流出 %.2f 亿 > 60日日均净流出额×%.0f%%（%.2f 亿）且现价跌破 VWAP（极端出逃）"
+                      % (outflow / 1e8, red_m * 100, f_red_thr / 1e8))
+    elif outflow is not None and f_yel_thr and outflow > f_yel_thr and below_vwap:
+        c2_yel.append("当日实时净流出 %.2f 亿 > 60日日均净流出额×%.0f%%（%.2f 亿）且破 VWAP（资金分歧，需极度缩量）"
+                      % (outflow / 1e8, yel_m * 100, f_yel_thr / 1e8))
     c2_level = LIGHT_RED if c2_red else LIGHT_YELLOW if c2_yel else LIGHT_GREEN
     c2_hits = c2_red + c2_yel
     if c2_hits:
         c2_reason = "；".join(c2_hits)
-    elif fund_closed and fund_unavailable:
-        c2_reason = FUND_CLOSED_OK
     else:
-        c2_reason = "净流出 < 1.0 亿 / 净流入 / 未破 VWAP，正常放行"
+        c2_reason = "净流出未达黄灯线 / 主力净流入 / 未破 VWAP，正常放行"
+    _fmt_yi = (lambda v: "%.2f亿" % (v / 1e8)) if f_red_thr else (lambda v: "不可用")
     c2_lines = [
         "主力净额 %s 元 ｜ 现价 %.4f / VWAP %.4f（%s）"
         % (("%+.0f" % net) if net is not None else "不可用", price, vwap,
            "已跌破" if below_vwap else "站上"),
-        "红灯线 流出 > %.1f 亿 + 破 VWAP ｜ 黄灯线 %.1f~%.1f 亿 + 破 VWAP ｜ 时段确认 %s"
-        % (f_red_thr / 1e8, f_yel_thr / 1e8, f_red_thr / 1e8,
-           str(ff.get("phase_label") or "连续竞价（接口开放）")),
+        "60日日均净流出额（绝对值）%s%s ｜ 样本 %d/%d 日 ｜ 阈值口径 ×%.0f%% / ×%.0f%%"
+        % ("%.2f亿" % (hist_avg / 1e8) if hist_ok else "不可用",
+           "（历史接口不可得，兜底基数）" if not ff.get("hist_available") else "",
+           int(_as_float(ff.get("hist_samples"), 0)),
+           int(_as_float(ff.get("hist_days"), 60)), red_m * 100, yel_m * 100),
+        # 三、UI 动态展示当前阈值数字
+        "当前红灯阈值：%s | 黄灯阈值：%s" % (_fmt_yi(f_red_thr or 0), _fmt_yi(f_yel_thr or 0)),
+        "时段确认 %s" % str(ff.get("phase_label") or "连续竞价（接口开放）"),
     ]
 
     # ── 卡片3：结构防跌（仅红绿，严禁黄灯） ──
@@ -872,7 +888,8 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     # v12.4：卡片1 只要因真实跌幅（极值/共振）红灯，横幅必须是
     # 「🚫 今日买入信号已暂停」；只有红灯不是由外围跌幅触发、而是纯「数据盲区」引起时
     # 才使用盲区专用文案。绝不出现「外围暴跌却显示环境安全」的荒谬状态。
-    data_blind = bool(failed_labels or fund_blind)
+    # v12.8：主力资金获取失败已降级黄灯（不再静默），data_blind 只认外围接口失败
+    data_blind = bool(failed_labels)
     _real_drop_red = any(("极值触发" in str(h) or "共振下跌" in str(h))
                          for h in cons["red_hits"])
     if data_blind and overall == LIGHT_RED and not _real_drop_red:
@@ -888,8 +905,12 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         checks["fund_inflow"] = {"ok": bool(net is not None and net > 0),
                                  "text": "主力资金净流入"}
     if cards[1]["yellow"]:
+        # v12.8 卡片2 黄灯：A 股自身须「极度缩量 + 结构脱离今日前低」才允许发买点
         checks.setdefault("vol_40", {"ok": bool(vol.get("shrink_40")),
                                      "text": "极度缩量（量能 < 20 日均量 40%）"})
+        checks.setdefault("structure_bounce",
+                          {"ok": bool(cg.get("checked") and not cg.get("blocked")),
+                           "text": "结构脱离今日前低（防动态追跌校验通过）"})
     degrade_ok = all(c["ok"] for c in checks.values()) if checks else True
     missing = [c["text"] for c in checks.values() if not c["ok"]]
 
@@ -919,7 +940,9 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     notes = ["三态风控：%s（红灯 %s ｜ 黄灯 %s）" %
              (banner_text, "、".join(red_names) or "无", "、".join(yel_names) or "无")]
     if data_blind:
-        notes.append("数据盲区防守：" + DATA_BLIND_MSG + "（禁止一切买入）")
+        notes.append("外围数据盲区防守：" + DATA_BLIND_MSG + "（禁止一切买入）")
+    if fund_degrade:
+        notes.append("主力资金降级黄灯：" + FUND_DEGRADE_MSG + "（须极度缩量 + 结构脱离今日前低）")
     if control["degrade_require"] and not degrade_ok:
         notes.append("黄灯苛刻条件未满足：" + "、".join(missing))
     return {"cards": cards, "card1": cards[0], "card2": cards[1], "card3": cards[2],
@@ -931,6 +954,8 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
             "overseas_status": dict(fstat), "overseas_failed": failed_labels,
             "data_blind": data_blind, "fund_blind": fund_blind,
             "fund_closed": fund_closed, "fund_unavailable": fund_unavailable,
+            "fund_degrade": fund_degrade, "fund_hist_avg": hist_avg if hist_ok else None,
+            "fund_red_threshold": f_red_thr, "fund_yellow_threshold": f_yel_thr,
             "fund_phase": str(ff.get("phase_label") or ""),
             "overseas_tier": tier, "overseas_consensus": cons,
             "chase_guard": cg, "score": score,

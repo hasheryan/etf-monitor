@@ -59,7 +59,7 @@ DEFAULTS = {
     "daily_filter_mode": "block",        # block=直接屏蔽 / downweight=降权（收紧量能与利润门槛）
     "daily_filter_block_close": 0,       # 1=连下午闭环接回也屏蔽；0=闭环配对豁免
     "daily_bearish_days": 3,             # 日线资金偏空的观察天数
-    "source_alert_enabled": 1,           # 主数据源降级是否推送微信告警
+    "source_alert_enabled": 1,           # 兼容旧配置；v12.7 起主源降级恒不推微信，仅 UI/日志
     # ── v4 新增：结构止损 + 以损定量仓位精算 ──
     "structure_enabled": 1,              # 1=启用结构止损模型（关闭则回到旧百分比止损）
     "tick_size": 0.001,                  # ETF 最小变动价位（元）
@@ -159,6 +159,15 @@ DEFAULTS = {
     "location_bet_drop_pct": -2.0,       # 低位博弈：单日跌幅 > 2%
     "location_bet_tail_open": "14:15",   # 低位博弈尾盘窗口
     "location_bet_tail_close": "14:50",
+    # ── v12.7 微信推送极端精简（Server酱每日仅 5 条免费额度） ──
+    "push_daily_limit": 5,               # 当日已发达到此值 → 非止损类强制静默
+    "push_cooldown_minutes": 30,         # 同一触发条件 30 分钟冷却（防尾盘阈值边缘连发）
+    "push_blind_fail_threshold": 3,      # 行情/外围接口连续失败 3 次才发 1 次盲区告警
+    # ── v12.8 主力资金动态阈值（取代固定 1.0亿/3.0亿） ──
+    "fund_hist_days": 60,                # 过去 60 个交易日
+    "fund_hist_red_multiple": 2.5,       # 红灯：日均净流出额 × 250% 且破 VWAP
+    "fund_hist_yellow_multiple": 1.5,    # 黄灯：日均净流出额 × 150% 且破 VWAP
+    "fund_hist_fallback_avg": 120000000.0,  # 历史接口抽风时的日均净流出额兜底基数（1.2亿）
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -929,6 +938,72 @@ def fetch_fundflow(cfg, now=None):
     return out
 
 
+# ── v12.8 主力资金动态阈值：60 日日均净流出额取代 1.0亿/3.0亿 固定金额 ──
+FUND_HIST_KEY = "fund_hist_60"
+
+
+def fetch_fund_history(cfg, store=None, now=None, force=False):
+    """每日一次抓过去 60 个交易日主力净额，取绝对值求「日均净流出额」。
+
+    阈值基数动态化：红灯线 = 日均 × 250%，黄灯线 = 日均 × 150%。
+    按天缓存到 Supabase KV，页面每 3 秒重绘 / 后台每轮巡检都不会打爆接口。
+    """
+    now = now or now_cn()
+    today = rules.today_key(now)
+    if store is not None and not force:
+        try:
+            cached = store.get(FUND_HIST_KEY, {}) or {}
+        except Exception:
+            cached = {}
+        if isinstance(cached, dict) and cached.get("date") == today:
+            hit = (safe_float(cached.get("avg_abs_outflow"), 0) > 0
+                   or time.time() - safe_float(cached.get("at_ts"), 0) < 600)
+            if hit:
+                return dict(cached)
+    days = int(safe_float(cfg.get("fund_hist_days", 60), 60))
+    series = []
+    try:
+        _, series = _em_fundflow_daily(cfg, days)
+    except Exception as e:
+        LOG.warning("60日资金流历史抓取失败：%s", str(e)[:120])
+    vals = [abs(float(v)) for v in series if isinstance(v, (int, float))]
+    avg = sum(vals) / len(vals) if vals else 0.0
+    payload = {"date": today, "at": iso_cn(now), "at_ts": time.time(),
+               "days": days, "samples": len(vals), "avg_abs_outflow": avg,
+               "source": "eastmoney/fflow/kline.101", "available": bool(vals)}
+    if store is not None:
+        try:
+            store.set(FUND_HIST_KEY, payload)
+        except Exception:
+            pass
+    return payload
+
+
+def attach_fund_history(ff, hist, cfg=None):
+    """把 60 日动态阈值写进资金流上下文，规则层 / UI 共用同一份数字。"""
+    ff = dict(ff) if isinstance(ff, dict) else {}
+    hist = hist if isinstance(hist, dict) else {}
+    cfg = cfg or {}
+    avg = safe_float(hist.get("avg_abs_outflow"), 0)
+    red_m = safe_float(cfg.get("fund_hist_red_multiple", 2.5), 2.5)
+    yel_m = safe_float(cfg.get("fund_hist_yellow_multiple", 1.5), 1.5)
+    ok = avg > 0 and bool(hist.get("available"))
+    if not ok:
+        # 历史接口抽风：用兜底日均基数（阈值仍按 ×250%/×150% 动态计算，非固定金额）
+        avg = abs(safe_float(cfg.get("fund_hist_fallback_avg", 120000000.0), 120000000.0))
+        ok = avg > 0
+        ff["hist_source"] = "fallback"
+    ff["hist_avg_outflow"] = avg if ok else None
+    ff["hist_samples"] = int(safe_float(hist.get("samples"), 0))
+    ff["hist_days"] = int(safe_float(hist.get("days"), 60))
+    ff["hist_available"] = ok
+    ff["fund_red_threshold"] = avg * red_m if ok else None
+    ff["fund_yellow_threshold"] = avg * yel_m if ok else None
+    ff["fund_red_multiple"] = red_m
+    ff["fund_yellow_multiple"] = yel_m
+    return ff
+
+
 def _bar_avg(b):
     """昨日均价：优先 成交额/成交量，退化用 (开+高+低+收)/4 典型价。"""
     amt, vol = safe_float(b.get("amount")), safe_float(b.get("volume"))
@@ -1238,19 +1313,24 @@ def esc_plain(v):
     return str(v).replace("`", "'").replace("\n", " ")[:200]
 
 
+SOURCE_DEGRADED_LOG_KEY = "source_degraded_log"
+
+
 def _push_source_alert(cfg, store, info):
-    """主源降级微信告警，复用 30 分钟冷却锁，避免持续故障刷屏。"""
-    if not info.get("active") or int(cfg.get("source_alert_enabled", 1)) != 1:
+    """v12.7：主数据源降级不再占用微信额度，只落库供 UI / 日志展示。
+
+    保留函数名与返回值语义（True 表示「已推送」，现在恒为 False），
+    便于旧调用点与测试桩兼容；降级文案 render_degrade() 仍供 UI 复用。
+    """
+    if not info.get("active"):
         return False
-    g = SignalGuard(store, cfg)
-    tk, _ = g.try_acquire("source_degraded")
-    if not tk:
-        return False
-    title, desp = render_degrade(info)
-    if push(cfg, title, desp):
-        g.mark_sent("source_degraded", tk, {"active": info.get("active")})
-        return True
-    g.release("source_degraded", tk)
+    try:
+        store.set(SOURCE_DEGRADED_LOG_KEY,
+                  {"at": iso_cn(), "active": info.get("active"),
+                   "failed": [esc_plain(str(x)[:160]) for x in (info.get("failed") or [])[:4]],
+                   "note": "仅 UI/日志展示，已取消微信推送（v12.7 极端精简）"})
+    except Exception:
+        pass
     return False
 
 
@@ -2358,7 +2438,10 @@ def _premarket_due(cfg, store, now=None):
 
 
 def premarket_scan(cfg=None, store=None, now=None, force=False, check_window=True):
-    """盘前宏观扫描：抓隔夜新闻 → 情绪评分 → 生成日报 → 微信推送（每日仅 1 次）。"""
+    """盘前宏观扫描：抓隔夜新闻 → 情绪评分 → 生成日报 → 仅落库供 UI 展示。
+
+    v12.7：日报已取消微信推送（白名单外），不占用 Server酱每日 5 条额度。
+    """
     cfg = cfg or load_config()
     store = store or StateStore(cfg)
     now = now or now_cn()
@@ -2373,22 +2456,15 @@ def premarket_scan(cfg=None, store=None, now=None, force=False, check_window=Tru
         sent = fetch_sentiment(cfg, store, now, force=True)
         risk = build_macro_risk(cfg, {"pct": None}, sent, now)
         out["score"] = sent.get("score")
-        g = SignalGuard(store, cfg)
-        tk, why = g.try_acquire_daily(MACRO_DAILY_TYPE)
-        if not tk:
-            out["reason"] = "今日日报已推送（%s）" % why
-            return out
         title, desp = render_macro_daily(cfg, sent, risk, None, now)
-        if push(cfg, title, desp):
-            g.mark_daily_sent(MACRO_DAILY_TYPE, tk, {"score": sent.get("score")})
-            store.set(MACRO_DAILY_KEY, {"date": rules.today_key(now), "at": iso_cn(now),
-                                        "score": sent.get("score"), "engine": sent.get("engine"),
-                                        "headlines": sent.get("headlines") or []})
-            out["pushed"] = True
-            out["reason"] = "盘前宏观情绪日报已推送"
-        else:
-            g.release_daily(MACRO_DAILY_TYPE, tk)
-            out["reason"] = "日报推送失败（SendKey 未配置或网络异常），锁已释放"
+        # v12.7：仅落库供 01 看板 / 折叠面板展示，绝不调用 push()
+        store.set(MACRO_DAILY_KEY, {"date": rules.today_key(now), "at": iso_cn(now),
+                                    "score": sent.get("score"), "engine": sent.get("engine"),
+                                    "headlines": sent.get("headlines") or [],
+                                    "ui_only": True, "title": title, "desp": desp})
+        out["pushed"] = False
+        out["ui_only"] = True
+        out["reason"] = "盘前宏观情绪日报已生成（仅 UI 展示，已取消微信推送）"
     except Exception as e:
         LOG.warning("盘前宏观扫描异常：%s", str(e)[:140])
         out["reason"] = "扫描异常已兜底：" + str(e)[:100]
@@ -3149,6 +3225,57 @@ def render_message(cfg, sig_type, snap, position, aux, metrics, phase=None):
     return title, "\n".join(L)
 
 
+# ── v12.7：实际微信推送使用「极度精简」正文；render_message 保留完整文案供 UI/日志/兼容 ──
+COMPACT_LABELS = {
+    "buy_point": "尾盘建仓", "t_buy": "正T低吸", "t_sell": "反T高抛",
+    "take_profit": "波段止盈", "stop_loss": "波段止损",
+    "structure_stop": "结构止损", "time_stop": "时间止损",
+    "absolute_stop": "绝对底线止损",
+}
+
+
+def render_compact(cfg, sig_type, snap, position, metrics, phase=None):
+    """极度精简：只保留 信号类型 / 现价+VWAP / 操作指令 / 核心辅助 四块。
+
+    完整版 render_message() 仍保留供 UI 与日志使用，但不再占用微信额度。
+    """
+    metrics = metrics if isinstance(metrics, dict) else {}
+    snap = snap if isinstance(snap, dict) else {}
+    label = COMPACT_LABELS.get(sig_type, rules.SIGNAL_LABELS.get(sig_type, sig_type))
+    price = safe_float(snap.get("price"))
+    w = safe_float(metrics.get("vwap")) or safe_float(snap.get("vwap")) or price
+    L = ["### 【%s】" % label, "现价 %.4f ｜ VWAP %.4f" % (price, w)]
+    if sig_type in PUSH_STOP_TYPES or sig_type == "take_profit":
+        L.append("操作指令：建议清仓")
+    elif sig_type == "buy_point":
+        amt = safe_float(metrics.get("suggest_amount")) or safe_float(metrics.get("final_amount"))
+        L.append("操作指令：建议买入金额 %s 元" % fmt_money(amt))
+    elif sig_type == "t_buy":
+        q2 = int(safe_float(metrics.get("suggest_qty")))
+        L.append("操作指令：建议买入 %s 份（做T闭环：今日买入T+1冻结，下午拉升卖出等量原有底仓平T）"
+                 % format(q2, ","))
+    elif sig_type == "t_sell":
+        q2 = int(safe_float(metrics.get("suggest_qty")))
+        L.append("操作指令：建议卖出 %s 份（做T闭环：下午回落至 VWAP 附近接回等额份额）"
+                 % format(q2, ","))
+    # 核心辅助：位置感知 + 外围状态，最多 3 条压成一行
+    aux = []
+    if str(metrics.get("location_warn") or ""):
+        aux.append(str(metrics["location_warn"]))
+    if str(metrics.get("location_tag") or ""):
+        aux.append(str(metrics["location_tag"]) + " 历史低位区")
+    else:
+        _loc = str(metrics.get("location_ui_text") or "")
+        if _loc and ("高位" in _loc or "低位" in _loc):
+            aux.append(_loc)
+    for x in (metrics.get("push_aux") or []):
+        if str(x) and str(x) not in aux:
+            aux.append(str(x))
+    if aux:
+        L.append("核心辅助：" + " / ".join(aux[:3]))
+    return "【%s】" % label, "\n".join(L)
+
+
 class SignalGuard:
     def __init__(self, store, cfg):
         self.store, self.cfg, self.symbol = store, cfg, str(cfg.get("symbol") or "159516")
@@ -3208,6 +3335,183 @@ class SignalGuard:
 
 
 # ══════════════════════════════════════════════════════════════════
+# 六-B、v12.7 微信推送极端精简：白名单 + 30 分钟冷却 + 每日 5 条额度守护
+#   Server酱免费额度每日仅 5 条。除「核心交易信号 / 保命警告」外一律不推送，
+#   改为网页 UI 展示或写日志。所有推送统一经过 push_guarded() 一道闸门，
+#   严禁任何模块绕过闸门直接调用 push()。
+# ══════════════════════════════════════════════════════════════════
+PUSH_BUDGET_KEY = "push_budget"          # Supabase KV：按天记录已发条数 / 冷却 / 明细
+PUSH_BLIND_KEY = "push_blind_streak"     # Supabase KV：接口连续失败轮数
+PUSH_DAILY_LIMIT = 5
+PUSH_COOLDOWN_MINUTES = 30
+PUSH_BLIND_FAILS = 3
+
+# 交易信号类白名单（4 类：波段建仓 / 正T低吸·反T高抛 / 止损 / 波段止盈）
+PUSH_SIGNAL_TYPES = frozenset({
+    "buy_point", "t_buy", "t_sell", "take_profit",
+    "stop_loss", "structure_stop", "time_stop", "absolute_stop",
+})
+# 止损类 = 保命信号，额度用尽后仍必须能发出去
+PUSH_STOP_TYPES = frozenset({"stop_loss", "structure_stop", "time_stop", "absolute_stop"})
+PUSH_ALLOWED = frozenset(
+    {"signal:" + t for t in PUSH_SIGNAL_TYPES} | {"risk:high_silence", "system:blind"})
+# 这两类当天最多 1 次，红灯持续不重复发送
+PUSH_DAILY_ONCE = frozenset({"risk:high_silence", "system:blind"})
+PUSH_CATEGORY_LABEL = {"risk:high_silence": "高危风控静默",
+                       "system:blind": "系统断连/数据盲区"}
+PUSH_NOTE = (
+    "📵 微信推送极端精简（v12.7）：Server酱每日仅 5 条免费额度，"
+    "仅【波段建仓 / 正T低吸 / 反T高抛 / 结构止损 / 绝对底线止损 / 波段止盈】、"
+    "【高危风控静默】、【系统断连/数据盲区】允许推送；"
+    "盘前宏观日报、新闻情绪扫描、场景状态切换、数据源降级等一律仅 UI 展示或写日志。"
+)
+
+
+def push_budget_state(store, cfg=None, now=None):
+    """读取当日推送额度状态（跨天自动归零），闸门与 UI 共用同一份数据。"""
+    now = now or now_cn()
+    today = rules.today_key(now)
+    try:
+        v = store.get(PUSH_BUDGET_KEY, {}) or {}
+    except Exception:
+        v = {}
+    v = v if isinstance(v, dict) else {}
+    if v.get("date") != today:
+        return {"date": today, "count": 0, "items": [], "cooldown": {}, "at": ""}
+    return {"date": today,
+            "count": int(safe_float(v.get("count"), 0)),
+            "items": [x for x in (v.get("items") or []) if isinstance(x, dict)][-16:],
+            "cooldown": dict(v.get("cooldown") or {}) if isinstance(v.get("cooldown"), dict) else {},
+            "at": str(v.get("at") or "")}
+
+
+def push_guarded(cfg, store, category, title, desp, *, now=None, is_stop=False,
+                 cooldown_key=None, daily_once=None):
+    """唯一推送闸门：白名单 → 30 分钟冷却 → 当日 5 条额度 → push()。
+
+    返回 (ok, reason)。ok=False 时调用方必须释放 SignalGuard 的 pending 锁。
+    额度/冷却持久化到 Supabase KV，云端休眠、多实例、页面每 3 秒重绘都绕不过。
+    """
+    now = now or now_cn()
+    cfg = cfg or {}
+    if category not in PUSH_ALLOWED:
+        return False, "白名单外，仅 UI/日志（不占微信额度）"
+    if category.startswith("signal:") and category[7:] in PUSH_STOP_TYPES:
+        is_stop = True
+    if daily_once is None:
+        daily_once = category in PUSH_DAILY_ONCE
+    key = str(cooldown_key or category)
+    st = push_budget_state(store, cfg, now)
+    cd_min = float(safe_float(cfg.get("push_cooldown_minutes", PUSH_COOLDOWN_MINUTES),
+                              PUSH_COOLDOWN_MINUTES))
+    try:
+        ts = now.timestamp()
+    except Exception:
+        ts = time.time()
+    last = safe_float(st["cooldown"].get(key), 0)
+    if last and ts - last < cd_min * 60:
+        return False, "同一触发条件 %g 分钟冷却中" % cd_min
+    if daily_once and any(str(x.get("category")) == category for x in st["items"]):
+        return False, "当日已推送过该告警（红灯持续不重复发送）"
+    limit = int(safe_float(cfg.get("push_daily_limit", PUSH_DAILY_LIMIT), PUSH_DAILY_LIMIT))
+    if st["count"] >= limit and not is_stop:
+        return False, "当日额度已用尽（%d/%d），非止损类强制静默" % (st["count"], limit)
+    if not push(cfg, title, desp):
+        return False, "推送失败（SendKey 未配置或网络异常）"
+    st["count"] += 1
+    st["cooldown"][key] = ts
+    _lab = PUSH_CATEGORY_LABEL.get(category)
+    if not _lab:
+        _lab = rules.SIGNAL_LABELS.get(category[7:], category) if category.startswith("signal:") else category
+    st["items"].append({"at": iso_cn(now), "time": now.strftime("%H:%M"),
+                        "category": category, "label": _lab,
+                        "title": str(title)[:100], "stop": bool(is_stop)})
+    st["items"] = st["items"][-16:]
+    st["at"] = iso_cn(now)
+    try:
+        store.set(PUSH_BUDGET_KEY, st)
+    except Exception as e:
+        LOG.warning("推送额度落库失败（本轮已推送）：%s", str(e)[:120])
+    return True, ""
+
+
+def note_blind_streak(store, blind, now=None):
+    """记录「行情 / 外围接口连续失败导致系统无法正常判断」的连续轮数。"""
+    now = now or now_cn()
+    today = rules.today_key(now)
+    try:
+        v = store.get(PUSH_BLIND_KEY, {}) or {}
+    except Exception:
+        v = {}
+    v = v if isinstance(v, dict) else {}
+    streak = int(safe_float(v.get("streak"), 0)) if v.get("date") == today else 0
+    streak = streak + 1 if blind else 0
+    try:
+        store.set(PUSH_BLIND_KEY, {"date": today, "streak": streak,
+                                  "at": iso_cn(now), "blind": bool(blind)})
+    except Exception:
+        pass
+    return streak
+
+
+def render_blind_alert(streak, detail="", now=None):
+    """【系统断连/数据盲区】极简正文：信号类型 / 盘面价格 / 操作指令 / 核心辅助。"""
+    now = now or now_cn()
+    L = ["### 系统断连/数据盲区（%s）" % iso_cn(now),
+         "现价 / VWAP：不可用",
+         "操作指令：暂停交易，人工看盘（今日买入信号已强制静默）",
+         "核心辅助：行情或外围接口连续失败 %d 次" % int(streak)]
+    if detail:
+        L.append(str(detail)[:100])
+    return "⚠️【系统断连/数据盲区】连续 %d 次失败" % int(streak), "\n".join(L)
+
+
+def render_high_silence(cfg, traffic, snap=None, now=None):
+    """【高危风控静默】极简正文；红灯来源只认「外围极值」或「资金大额出逃」。"""
+    now = now or now_cn()
+    snap = snap if isinstance(snap, dict) else {}
+    tr = traffic if isinstance(traffic, dict) else {}
+    cards = tr.get("cards") if isinstance(tr.get("cards"), list) else []
+    cons = tr.get("overseas_consensus") if isinstance(tr.get("overseas_consensus"), dict) else {}
+    hits = [str(h) for h in (cons.get("red_hits") or [])]
+    for c in cards:
+        if isinstance(c, dict) and c.get("key") == "fund":
+            hits += [str(h) for h in (c.get("hits") or [])]
+    src = ("外围极值 / 共振暴跌" if any(("极值触发" in h or "共振下跌" in h) for h in hits)
+           else "主力资金大额出逃" if any(("净流出" in h or "出逃" in h) for h in hits)
+           else "红灯禁止买入")
+    price = safe_float(snap.get("price"))
+    w = safe_float(snap.get("vwap")) or price
+    L = ["### 高危风控静默（%s）" % iso_cn(now),
+         "现价 %.4f ｜ VWAP %.4f" % (price, w),
+         "操作指令：今日禁止买入（波段建仓 / 正T低吸全部静默，止损清仓不受限）",
+         "核心辅助：%s，当天仅此 1 次提醒" % src]
+    return "🚫【高危风控静默】今日禁止买入", "\n".join(L)
+
+
+def maybe_push_blind(cfg, store, blind, now=None, res=None, detail=""):
+    """连续失败 3 次才发 1 次盲区告警；未达阈值只写日志（不占微信额度）。"""
+    now = now or now_cn()
+    cfg = cfg or {}
+    streak = note_blind_streak(store, blind, now)
+    thr = int(safe_float(cfg.get("push_blind_fail_threshold", PUSH_BLIND_FAILS),
+                         PUSH_BLIND_FAILS))
+    if blind and streak >= thr:
+        title, desp = render_blind_alert(streak, detail, now)
+        ok, why = push_guarded(cfg, store, "system:blind", title, desp, now=now)
+        line = ("接口连续失败 %d/%d 次，" % (streak, thr) +
+                ("已推送【系统断连/数据盲区】告警 1 次" if ok else "告警未推送（%s）" % why))
+    elif blind:
+        line = "接口连续失败 %d/%d 次，仅记录日志，未达阈值不推送" % (streak, thr)
+    else:
+        line = "接口恢复，连续失败计数已清零"
+    if isinstance(res, dict):
+        res["messages"].append(line)
+        res["blind_streak"] = streak
+    return streak
+
+
+# ══════════════════════════════════════════════════════════════════
 # 七、单轮巡检
 # ══════════════════════════════════════════════════════════════════
 def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None):
@@ -3233,27 +3537,30 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
 
         snap = fetch_snapshot(cfg, on_degrade=_on_degrade)
         if not snap:
-            tk, why = g.try_acquire("interface_error")
-            if tk:
-                t, d = render_error("interface_error", "腾讯/东方财富/akshare 行情接口全部不可用")
-                g.mark_sent("interface_error", tk) if push(cfg, t, d) else g.release("interface_error", tk)
-            res["messages"].append("全部行情接口异常，已推送「接口异常，请人工看盘」，程序未退出")
+            # v12.7：行情全挂不再立即推微信，连续失败 3 次才发 1 次【系统断连/数据盲区】
+            maybe_push_blind(cfg, store, True, now=now, res=res,
+                             detail="腾讯/东方财富/akshare 行情接口全部不可用")
+            res["messages"].append("全部行情接口异常：仅记录日志，程序未退出")
             store.set("heartbeat", {"at": iso_cn(now), "reason": "行情接口全挂", "trigger": trigger})
             return res
         res["source"] = snap.get("source")
         if degrade.get("active"):
             res["degraded"] = degrade
             try:
-                if _push_source_alert(cfg, store, degrade):
-                    res["messages"].append("腾讯主源失败，已切换 %s 并推送微信告警（30 分钟冷却）" % degrade["active"])
-                else:
-                    res["messages"].append("腾讯主源失败，已切换 %s（告警处于冷却中或未配置 SendKey）" % degrade["active"])
+                _push_source_alert(cfg, store, degrade)
+                res["messages"].append("腾讯主源失败，已切换 %s；数据源降级仅 UI/日志，不占微信额度"
+                                       % degrade["active"])
             except Exception as e:
-                LOG.warning("数据源降级告警异常：%s", e)
+                LOG.warning("数据源降级日志异常：%s", e)
         minutes = fetch_minutes(cfg, snap)
         bars = fetch_daily(cfg)
         aux = fetch_aux(cfg)
         ff = fetch_fundflow(cfg)
+        # v12.8：60 日动态阈值（按天缓存；失败 10 分钟内不重试，避免打爆接口）
+        try:
+            ff = attach_fund_history(ff, fetch_fund_history(cfg, store=store, now=now), cfg)
+        except Exception as e:
+            LOG.warning("资金流动态阈值附加失败（按降级黄灯处理）：%s", str(e)[:100])
         # ── v10：外围快照（隔夜按天缓存 + 盘中实时按 TTL 缓存） ──
         ov = fetch_overseas(cfg, store=store, now=now)
         aux = dict(aux, overseas=ov)
@@ -3284,16 +3591,9 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         macro = build_macro_risk(cfg, snap, sent, now, overseas=ov)
         mctx = dict(mctx, macro_risk=macro)
         if ohigh["fired"]:
-            tk, why = g.try_acquire_daily(OVERSEAS_HIGH_TYPE)
-            if tk:
-                ht, hd = render_overseas_high(cfg, ov, ohigh["tier"], now)
-                if push(cfg, ht, hd):
-                    g.mark_daily_sent(OVERSEAS_HIGH_TYPE, tk,
-                                      {"level": "high", "nq_pct": ohigh["tier"].get("nq_pct")})
-                    res["messages"].append("外围高危：已推送微信通知，今日买入信号全部静默")
-                else:
-                    g.release_daily(OVERSEAS_HIGH_TYPE, tk)
-                    res["messages"].append("外围高危：微信通知推送失败，锁已释放")
+            # v12.7：不再单独推「外围极端暴跌」通知，统一收敛为总控裁决后的
+            # 【高危风控静默】一条（当天仅 1 次，红灯持续不重复）。
+            res["messages"].append("外围红灯首次触发：【高危风控静默】由总控裁决统一发送（当天仅 1 次）")
         res["overseas"] = {"level": ohigh["tier"]["level"], "label": ohigh["tier"]["label"],
                            "reason": ohigh["tier"]["reason"], "high": ohigh["tier"]["high"],
                            "degrade": ohigh["tier"]["degrade"], "locked": ohigh["locked"],
@@ -3309,18 +3609,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                         "scanned": bool(sent.get("items")) or sent.get("score") is not None,
                         "overseas_level": ohigh["tier"]["level"]}
         if macro["brake"]:
-            tk, why = g.try_acquire_daily(MACRO_BRAKE_TYPE)
-            if tk:
-                bt, bd = macro_brake_message(cfg, macro)
-                if push(cfg, bt, bd):
-                    g.mark_daily_sent(MACRO_BRAKE_TYPE, tk,
-                                      {"score": macro.get("score"), "reason": macro["reason"]})
-                    res["messages"].append("宏观风控刹车：已推送微信提醒，今日买入信号全部静默")
-                else:
-                    g.release_daily(MACRO_BRAKE_TYPE, tk)
-                    res["messages"].append("宏观风控刹车：微信提醒推送失败，锁已释放")
-            else:
-                res["messages"].append("宏观风控刹车：提醒今日已推送（%s）" % why)
+            # v12.7：新闻情绪扫描结果 / 宏观刹车属白名单外，仅 UI 展示 + 日志
+            res["messages"].append("宏观风控刹车（新闻情绪扫描结果）：仅 UI/日志展示，已取消微信推送；今日买入信号仍全部静默")
         res["direction"] = {"fundflow_veto": mctx.get("fundflow_veto"),
                             "fundflow_below_vwap": mctx.get("fundflow_below_vwap"),
                             "fundflow_veto_outflow": mctx.get("fundflow_veto_threshold"),
@@ -3387,6 +3677,32 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         _light = sync_macro_light(cfg, store, r["market_context"].get("traffic"), now=now)
         res["macro_light"] = {"level": _light["level"], "changed": _light["changed"],
                               "line": _light["line"]}
+        # ── v12.7 微信推送极端精简：统一在总控裁决后判定两条保命告警 ──
+        _tr0 = r["market_context"].get("traffic") or {}
+        _cons0 = _tr0.get("overseas_consensus") or {}
+        _fund_hits = []
+        for _c in (_tr0.get("cards") or []):
+            if isinstance(_c, dict) and _c.get("key") == "fund" and _c.get("red"):
+                _fund_hits += [str(h) for h in (_c.get("hits") or [])]
+        _ov_extreme = any(("极值触发" in str(h) or "共振下跌" in str(h))
+                          for h in (_cons0.get("red_hits") or []))
+        _fund_outflow = any(("净流出" in h or "坚决出逃" in h) for h in _fund_hits)
+        _blocked = bool((_tr0.get("control") or {}).get("block_buy_point"))
+        # ①【高危风控静默】：盘中首次因外围极值 / 资金大额出逃红灯导致禁止买入 → 当天仅 1 次
+        if _blocked and (_ov_extreme or _fund_outflow):
+            t_h, d_h = render_high_silence(cfg, _tr0, snap, now)
+            ok_h, why_h = push_guarded(cfg, store, "risk:high_silence", t_h, d_h, now=now)
+            res["messages"].append("【高危风控静默】" +
+                                   ("已推送微信（当天仅 1 次，红灯持续不重复）" if ok_h
+                                    else "未推送：" + why_h))
+        # ②【系统断连/数据盲区】：外围/资金流接口连续失败 3 次才发 1 次
+        maybe_push_blind(cfg, store, bool(_tr0.get("data_blind")), now=now, res=res,
+                         detail=str(_tr0.get("overseas_failed") or "")[:100])
+        # 精简正文的「核心辅助」：外围红灯状态（用户示例：外围红灯已解除）
+        _push_aux_global = ("外围红灯已解除，恢复买点判定"
+                            if ohigh["locked"] and _cons0.get("level") != "red"
+                            else "外围红灯中，仅止损清仓放行" if _tr0.get("any_red")
+                            else "外围无极值/共振")
         # v12.6：位置感知裁决回传后台结果，便于日志/自省与前端同一份口径核对
         _lo = r["market_context"].get("location") or {}
         _lb2 = r["market_context"].get("low_bet") or {}
@@ -3415,6 +3731,7 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                 continue
             met = (ev["buy_metrics"] or s.get("metrics") or {}) if t == "buy_point" else (s.get("metrics") or {})
             met = dict(met)
+            met["push_aux"] = [_push_aux_global]
             # ── v8：跳空战术 / 极值反转豁免的推送文案标记 ──
             _gn = str(s.get("gap_note") or gap.get("message") or "")
             if _gn:
@@ -3466,10 +3783,13 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
             if s.get("overseas_tag"):
                 met["overseas_tag"] = s["overseas_tag"]
                 met["title_tag"] = str(met.get("title_tag") or "") + str(s["overseas_tag"])
-            title, desp = render_message(cfg, t, snap, pos, aux, met, s.get("t_phase"))
+            # v12.7：实际微信推送改用极简正文，并统一经过白名单 / 冷却 / 额度闸门
+            title, desp = render_compact(cfg, t, snap, pos, met, s.get("t_phase"))
             extra = {"time": now.strftime("%H:%M"), "price": snap.get("price"),
                      "qty": int(safe_float(met.get("suggest_qty"))), "type": t}
-            if push(cfg, title, desp):
+            _ok, _why = push_guarded(cfg, store, "signal:" + t, title, desp,
+                                     now=now, cooldown_key="signal:" + t)
+            if _ok:
                 (g.mark_daily_sent if (is_t or _low_bet) else g.mark_sent)(
                     "low_bet" if _low_bet else t, tk, extra)
                 rules.record_signal(state, t, now=now, extra=extra)
@@ -3491,7 +3811,7 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                 (g.release_daily if (is_t or _low_bet) else g.release)(
                     "low_bet" if _low_bet else t, tk)
                 res["signals"].append({"type": t, "pushed": False})
-                res["messages"].append(t + " 推送失败，锁已释放，下轮重试")
+                res["messages"].append("%s 未推送（%s），锁已释放" % (t, _why))
         store.set("heartbeat", {"at": iso_cn(now), "reason": "巡检完成", "trigger": trigger})
         store.set("last_check", {"at": iso_cn(now), "price": snap.get("price"), "pct": snap.get("pct"),
                                  "vwap": minutes.get("vwap"), "source": snap.get("source"),
@@ -3503,18 +3823,16 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         try:
             if _premarket_due(cfg, store, now):
                 sc = premarket_scan(cfg=cfg, store=store, now=now)
-                if sc.get("pushed"):
-                    res["messages"].append("盘前宏观情绪日报已补发推送（调度器漏跑兜底）")
+                if sc.get("ui_only"):
+                    res["messages"].append("盘前宏观情绪日报已生成（仅 UI 展示，不占微信额度）")
         except Exception as e:
             LOG.warning("盘前日报兜底异常：%s", str(e)[:100])
     except Exception as e:
         LOG.exception("巡检未预期异常，已兜底")
         res["ok"], res["error"] = False, repr(e)
         try:
-            tk, _ = g.try_acquire("runtime_error")
-            if tk:
-                t, d = render_error("runtime_error", repr(e))
-                g.mark_sent("runtime_error", tk) if push(cfg, t, d) else g.release("runtime_error", tk)
+            # v12.7：程序异常归入【系统断连/数据盲区】，连续 3 次才发 1 次
+            maybe_push_blind(cfg, store, True, now=now, res=res, detail=repr(e)[:100])
         except Exception:
             pass
         try:
@@ -3544,7 +3862,7 @@ def start_scheduler(cfg=None, interval=None):
             LOG.exception("后台巡检异常（已吞掉）")
 
     def premarket():
-        """每日盘前宏观扫描（akshare 隔夜新闻 → 大模型情绪 → 日报推微信）。"""
+        """每日盘前宏观扫描（akshare 隔夜新闻 → 大模型情绪 → 日报仅落库供 UI 展示）。"""
         try:
             ok, why = rules.is_trading_day()
             if not ok:
