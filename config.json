@@ -27,8 +27,8 @@
   "recent_minutes": 5,
   "cooldown_minutes": 30,
   "check_interval_seconds": 300,
-  "supabase_url": "https://pavrosqvuhcawklkfyfa.supabase.co",
-  "supabase_key": "sb_publishable_O33LV55gBPfstwGDG8zHCw_6vKTJn8D",
+  "supabase_url": "",
+  "supabase_key": "",
   "supabase_table": "etf_state",
   "news_keywords": "半导体,芯片,费半,SOX,光刻,晶圆,存储",
   "sox_symbol": "gb_$sox",
@@ -126,5 +126,10 @@
   "fund_hist_days": 60,
   "fund_hist_red_multiple": 2.5,
   "fund_hist_yellow_multiple": 1.5,
-  "fund_hist_fallback_avg": 120000000.0
+  "fund_hist_fallback_avg": 120000000.0,
+  "enable_daily_report": false,
+  "morning_report": false,
+  "macro_push": false,
+  "status_push": false,
+  "push_whitelist_enabled": 1
 }

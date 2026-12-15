@@ -168,6 +168,12 @@ DEFAULTS = {
     "fund_hist_red_multiple": 2.5,       # 红灯：日均净流出额 × 250% 且破 VWAP
     "fund_hist_yellow_multiple": 1.5,    # 黄灯：日均净流出额 × 150% 且破 VWAP
     "fund_hist_fallback_avg": 120000000.0,  # 历史接口抽风时的日均净流出额兜底基数（1.2亿）
+    # ── v12.9 定时推送总开关（全部默认关闭：网页能看到的数据一律不推微信） ──
+    "enable_daily_report": False,        # 盘前宏观情绪日报
+    "morning_report": False,             # 早盘播报
+    "macro_push": False,                 # 宏观/新闻/情绪扫描推送
+    "status_push": False,                # 盘中状态同步 / 风控状态变化（亮红灯黄灯）
+    "push_whitelist_enabled": 1,         # 发送入口硬白名单（不可关闭）
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -2417,6 +2423,15 @@ def render_macro_daily(cfg, sentiment, risk, snap=None, now=None):
     return "📰 盘前宏观情绪日报（%s）" % now.strftime("%Y-%m-%d"), "\n".join(L)
 
 
+def scheduled_push_enabled(cfg=None):
+    """v12.9：定时推送总开关的实际读取。config.json 中 4 个开关默认全 false，
+    表示盘前日报/早盘播报/宏观情绪/状态同步一律不推送微信（仅 UI 展示）。
+    """
+    cfg = cfg or {}
+    return any(bool(cfg.get(k)) for k in
+               ("enable_daily_report", "morning_report", "macro_push", "status_push"))
+
+
 def _premarket_due(cfg, store, now=None):
     """日报补发判定：处于盘前扫描时间窗内且今日未发过（应对云端休眠导致 cron 漏跑）。"""
     now = now or now_cn()
@@ -2445,7 +2460,8 @@ def premarket_scan(cfg=None, store=None, now=None, force=False, check_window=Tru
     cfg = cfg or load_config()
     store = store or StateStore(cfg)
     now = now or now_cn()
-    out = {"pushed": False, "reason": "", "score": None, "at": iso_cn(now)}
+    out = {"pushed": False, "reason": "", "score": None, "at": iso_cn(now),
+           "scheduled_push": scheduled_push_enabled(cfg)}
     if not cfg.get("macro_enabled", 1):
         out["reason"] = "宏观风控未启用"
         return out
@@ -3049,6 +3065,15 @@ def step_structure(struct, cfg, snap, bars, pos, now=None, regime=None):
 # 六、推送 / 文案 / 冷却锁
 # ══════════════════════════════════════════════════════════════════
 def push(cfg, title, desp):
+    """Server酱发送入口。v12.9 硬性白名单：白名单外一律在此拦截，绝不发出。
+
+    这是最后一道防线——即使任何模块绕过 push_guarded() 闸门直接调用本函数，
+    日报 / 盘前情绪 / 新闻扫描 / 早盘播报 / 风控状态变化（亮红灯黄灯）等
+    也只会写日志，不会消耗 Server酱每日 5 条免费额度。
+    """
+    if not push_whitelist_allows(title):
+        LOG.warning("微信推送已被白名单硬拦截（仅交易信号/断连告警可发，不占额度）：%s", title)
+        return False
     key = str(cfg.get("sendkey") or "").strip()
     if not key or key.startswith("YOUR_"):
         LOG.warning("SendKey 未配置，跳过推送：%s", title)
@@ -3342,28 +3367,58 @@ class SignalGuard:
 # ══════════════════════════════════════════════════════════════════
 PUSH_BUDGET_KEY = "push_budget"          # Supabase KV：按天记录已发条数 / 冷却 / 明细
 PUSH_BLIND_KEY = "push_blind_streak"     # Supabase KV：接口连续失败轮数
+HIGH_SILENCE_KEY = "high_silence_ui"     # 高危风控静默：仅 UI 展示，不推送微信
 PUSH_DAILY_LIMIT = 5
 PUSH_COOLDOWN_MINUTES = 30
 PUSH_BLIND_FAILS = 3
 
-# 交易信号类白名单（4 类：波段建仓 / 正T低吸·反T高抛 / 止损 / 波段止盈）
+# 交易信号类白名单（4 类：波段建仓 / 正T低吸·反T高抛·做T平仓 / 止损 / 波段止盈）
 PUSH_SIGNAL_TYPES = frozenset({
     "buy_point", "t_buy", "t_sell", "take_profit",
     "stop_loss", "structure_stop", "time_stop", "absolute_stop",
 })
-# 止损类 = 保命信号，额度用尽后仍必须能发出去
 PUSH_STOP_TYPES = frozenset({"stop_loss", "structure_stop", "time_stop", "absolute_stop"})
+# v12.9：按用户最新口径，【高危风控静默】/风控状态变化已从白名单移除，
+#   仅保留「系统接口连续失败告警」（极端断连时发 1 条）。
 PUSH_ALLOWED = frozenset(
-    {"signal:" + t for t in PUSH_SIGNAL_TYPES} | {"risk:high_silence", "system:blind"})
-# 这两类当天最多 1 次，红灯持续不重复发送
-PUSH_DAILY_ONCE = frozenset({"risk:high_silence", "system:blind"})
-PUSH_CATEGORY_LABEL = {"risk:high_silence": "高危风控静默",
-                       "system:blind": "系统断连/数据盲区"}
+    {"signal:" + t for t in PUSH_SIGNAL_TYPES} | {"system:blind"})
+PUSH_DAILY_ONCE = frozenset({"system:blind"})
+PUSH_CATEGORY_LABEL = {"system:blind": "系统断连/数据盲区"}
+
+# 发送入口硬白名单（title 关键词）：闸门之外再加一道，防止任何模块绕过 push_guarded()
+PUSH_TITLE_KEYWORDS = frozenset({
+    "尾盘建仓", "波段建仓", "正T低吸", "反T高抛", "做T平仓", "波段止盈",
+    "波段止损", "结构止损", "结构破位止损", "时间止损",
+    "绝对底线止损", "绝对止损", "系统断连/数据盲区",
+})
+# 明确禁止的关键词：命中即拒绝（日报 / 播报 / 扫描 / 风控状态 / 降级等）
+PUSH_TITLE_DENY = frozenset({
+    "盘前宏观", "日报", "早盘播报", "新闻扫描", "情绪扫描", "盘中状态",
+    "风控静默", "静默通知", "状态同步", "红灯", "黄灯", "数据源降级",
+    "宏观情绪", "场景切换", "降级告警",
+})
+
+
+def push_whitelist_allows(title, category=None):
+    """v12.9 发送入口硬白名单校验（push() 与 notifier.push() 共用口径）。
+
+    category 由闸门显式传入时以 PUSH_ALLOWED 为准；否则按 title 关键词兜底，
+    保证「绕过闸门直接调 push()」也发不出任何非交易/保命提示。
+    """
+    if category is not None:
+        return category in PUSH_ALLOWED
+    t = str(title or "")
+    if any(k in t for k in PUSH_TITLE_DENY):
+        return False
+    return any(k in t for k in PUSH_TITLE_KEYWORDS)
+
+
 PUSH_NOTE = (
-    "📵 微信推送极端精简（v12.7）：Server酱每日仅 5 条免费额度，"
-    "仅【波段建仓 / 正T低吸 / 反T高抛 / 结构止损 / 绝对底线止损 / 波段止盈】、"
-    "【高危风控静默】、【系统断连/数据盲区】允许推送；"
-    "盘前宏观日报、新闻情绪扫描、场景状态切换、数据源降级等一律仅 UI 展示或写日志。"
+    "📵 微信推送硬性白名单（v12.9）：Server酱每日仅 5 条免费额度，"
+    "仅【波段建仓 / 正T低吸 / 反T高抛 / 做T平仓 / 波段止盈 / 结构止损 / 绝对止损】"
+    "与【系统接口连续失败告警（极端断连发 1 条）】允许推送；"
+    "盘前宏观日报、早盘播报、新闻/情绪扫描、盘中状态同步、风控静默通知（亮红灯黄灯）、"
+    "场景状态切换、数据源降级一律仅写网页 UI 或日志，严禁调用微信推送。"
 )
 
 
@@ -3414,8 +3469,24 @@ def push_guarded(cfg, store, category, title, desp, *, now=None, is_stop=False,
     if daily_once and any(str(x.get("category")) == category for x in st["items"]):
         return False, "当日已推送过该告警（红灯持续不重复发送）"
     limit = int(safe_float(cfg.get("push_daily_limit", PUSH_DAILY_LIMIT), PUSH_DAILY_LIMIT))
-    if st["count"] >= limit and not is_stop:
-        return False, "当日额度已用尽（%d/%d），非止损类强制静默" % (st["count"], limit)
+    if st["count"] >= limit:
+        # v12.9：达到 5 条上限后一律不再调用 API（严禁超发）；
+        # 止损类仅保留本地记录（网页 UI / 日志），不占额度、不发微信。
+        if is_stop:
+            st["items"].append({"at": iso_cn(now), "time": now.strftime("%H:%M"),
+                                "category": category,
+                                "label": PUSH_CATEGORY_LABEL.get(category)
+                                         or rules.SIGNAL_LABELS.get(category[7:], category),
+                                "title": str(title)[:100], "stop": True,
+                                "local_only": True,
+                                "note": "额度用尽，仅本地记录，未调用 API"})
+            st["items"] = st["items"][-16:]
+            try:
+                store.set(PUSH_BUDGET_KEY, st)
+            except Exception:
+                pass
+            return False, "当日额度已用尽（%d/%d），止损类仅保留本地记录，不再调用 API" % (st["count"], limit)
+        return False, "当日额度已用尽（%d/%d），强制静默（不调用 API）" % (st["count"], limit)
     if not push(cfg, title, desp):
         return False, "推送失败（SendKey 未配置或网络异常）"
     st["count"] += 1
@@ -3688,13 +3759,15 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                           for h in (_cons0.get("red_hits") or []))
         _fund_outflow = any(("净流出" in h or "坚决出逃" in h) for h in _fund_hits)
         _blocked = bool((_tr0.get("control") or {}).get("block_buy_point"))
-        # ①【高危风控静默】：盘中首次因外围极值 / 资金大额出逃红灯导致禁止买入 → 当天仅 1 次
+        # ①【高危风控静默】v12.9：已从微信白名单移除，风控状态变化一律仅写网页 UI / 日志
         if _blocked and (_ov_extreme or _fund_outflow):
             t_h, d_h = render_high_silence(cfg, _tr0, snap, now)
-            ok_h, why_h = push_guarded(cfg, store, "risk:high_silence", t_h, d_h, now=now)
-            res["messages"].append("【高危风控静默】" +
-                                   ("已推送微信（当天仅 1 次，红灯持续不重复）" if ok_h
-                                    else "未推送：" + why_h))
+            try:
+                store.set(HIGH_SILENCE_KEY, {"date": rules.today_key(now), "at": iso_cn(now),
+                                             "title": t_h, "desp": d_h, "ui_only": True})
+            except Exception:
+                pass
+            res["messages"].append("【高危风控静默】仅 UI 展示/日志（已取消微信推送，不占额度）")
         # ②【系统断连/数据盲区】：外围/资金流接口连续失败 3 次才发 1 次
         maybe_push_blind(cfg, store, bool(_tr0.get("data_blind")), now=now, res=res,
                          detail=str(_tr0.get("overseas_failed") or "")[:100])
@@ -3819,14 +3892,10 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                                  "direction": res["direction"], "macro": res.get("macro"),
                                  "notes": res["notes"][:12]})
         store.set("last_snapshot", snap)
-        # ── v6：盘前日报补发兜底（云端休眠导致 08:30 cron 漏跑时，首轮巡检补上） ──
-        try:
-            if _premarket_due(cfg, store, now):
-                sc = premarket_scan(cfg=cfg, store=store, now=now)
-                if sc.get("ui_only"):
-                    res["messages"].append("盘前宏观情绪日报已生成（仅 UI 展示，不占微信额度）")
-        except Exception as e:
-            LOG.warning("盘前日报兜底异常：%s", str(e)[:100])
+        # v12.9：盘前日报定时/兜底触发链已彻底删除（8:30 cron + 首轮巡检补发）。
+        # 用户明确要求：控制台/网页能看到的数据一律不推送微信，额度只留给买卖点。
+        # premarket_scan()/render_macro_daily() 仅保留为「按需生成 UI 数据」的工具函数，
+        # 不再被任何定时任务或巡检自动调用；已有缓存仍供网页只读展示。
     except Exception as e:
         LOG.exception("巡检未预期异常，已兜底")
         res["ok"], res["error"] = False, repr(e)
@@ -3861,20 +3930,12 @@ def start_scheduler(cfg=None, interval=None):
         except Exception:
             LOG.exception("后台巡检异常（已吞掉）")
 
-    def premarket():
-        """每日盘前宏观扫描（akshare 隔夜新闻 → 大模型情绪 → 日报仅落库供 UI 展示）。"""
-        try:
-            ok, why = rules.is_trading_day()
-            if not ok:
-                LOG.info("非交易日，跳过盘前宏观扫描：%s", why)
-                return
-            r = premarket_scan(cfg=cfg, check_window=False)
-            LOG.info("盘前宏观扫描：%s", r.get("reason"))
-        except Exception:
-            LOG.exception("盘前宏观扫描异常（已吞掉）")
+    # v12.9：原 08:30 盘前宏观日报 cron 与 premarket() 任务已彻底删除。
+    # 该任务历史上会在每日 8:30 生成并推送【盘前宏观情绪日报】，白白消耗 Server酱额度。
+    # 现在日报数据只允许在网页 UI 里只读展示，不再有任何定时生成/推送入口。
 
     def overseas_night():
-        """每日 9:00 抓隔夜 SOX 常规收盘涨跌幅（云端休眠时由首轮巡检自动补抓）。"""
+        """每日 9:00 抓隔夜 SOX 收盘涨跌幅（纯数据层，绝不推送微信）。"""
         try:
             ok, why = rules.is_trading_day()
             if not ok:
@@ -3892,12 +3953,8 @@ def start_scheduler(cfg=None, interval=None):
         s = BackgroundScheduler(timezone="Asia/Shanghai")
     s.add_job(job, "interval", seconds=sec, id="etf_monitor", max_instances=1,
               coalesce=True, replace_existing=True)
-    try:
-        h, m = [int(x) for x in str(cfg.get("macro_scan_clock") or "08:30").split(":")[:2]]
-        s.add_job(premarket, "cron", hour=h, minute=m, day_of_week="mon-fri",
-                  id="macro_daily", max_instances=1, coalesce=True, replace_existing=True)
-    except Exception as e:
-        LOG.warning("盘前日报定时器注册失败：%s", e)
+    # 8:30 盘前日报 cron 已删除（v12.9）；保留的 9:00 overseas_night 只抓行情数据，
+    # 调用链里不含任何 push() / push_guarded()，不会消耗微信额度。
     try:
         h2, m2 = [int(x) for x in str(cfg.get("overseas_night_scan_clock") or "09:00").split(":")[:2]]
         s.add_job(overseas_night, "cron", hour=h2, minute=m2, day_of_week="mon-fri",

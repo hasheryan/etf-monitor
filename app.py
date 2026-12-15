@@ -940,9 +940,13 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
     # ── v12.7 微信推送极端精简：额度 / 白名单 / 连续失败计数（仅 UI 展示） ──
     _budget = bot.push_budget_state(store, cfg, rules.now_cn())
     _plimit = int(bot.safe_float(cfg.get("push_daily_limit"), 5))
-    _ovrows.append(_row("微信推送额度（精简模式）",
-                        '<span class="mini">今日已发 %d/%d 条 ｜ 30 分钟冷却 ｜ 额度用尽后仅止损类可发</span>'
+    _ovrows.append(_row("微信推送额度（硬性白名单）",
+                        '<span class="mini">今日已发 %d/%d 条 ｜ 同一买卖信号 30 分钟冷却 ｜ '
+                        '满额后所有类型不再调用 API（止损仅留本地记录）</span>'
                         % (_budget["count"], _plimit)))
+    _ovrows.append(_row("定时推送开关（v12.9 已全禁）",
+                        '<span class="mini">enable_daily_report / morning_report / macro_push / status_push '
+                        '= false ｜ 8:30 盘前日报 cron 已删除 ｜ 调度器仅保留纯数据抓取（不推送）</span>'))
     _ovrows.append(_row("推送白名单 / 取消项", '<span class="mini">%s</span>' % esc(bot.PUSH_NOTE)))
     _pitems = _budget.get("items") or []
     _ovrows.append(_row("最近推送明细", '<span class="mini">%s</span>' % esc(
@@ -960,9 +964,15 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
                                esc(str(_deglog.get("at") or "")))))
     _daily = store.get(bot.MACRO_DAILY_KEY, {}) or {}
     if _daily.get("ui_only"):
-        _ovrows.append(_row("盘前宏观日报（仅 UI）", '<span class="mini">%s 生成 ｜ 情绪评分 %s ｜ 已取消微信推送</span>'
+        _ovrows.append(_row("盘前宏观日报（仅 UI）", '<span class="mini">%s 生成 ｜ 情绪评分 %s ｜ '
+                            '已取消微信推送，定时生成已禁用</span>'
                             % (esc(str(_daily.get("at") or "")),
                                esc(str(_daily.get("score") if _daily.get("score") is not None else "—")))))
+    _hs = store.get(bot.HIGH_SILENCE_KEY, {}) or {}
+    if _hs.get("ui_only"):
+        _ovrows.append(_row("高危风控静默（仅 UI）", '<span class="mini">%s 触发 ｜ '
+                            '风控状态变化已取消微信推送，不占额度</span>'
+                            % esc(str(_hs.get("at") or ""))))
     _ovrows.append(_row("新闻情绪扫描结果（仅 UI）",
                         '<span class="mini">%s ｜ 刹车 %s ｜ 已取消微信推送</span>'
                         % (esc(str((macro or {}).get("scan_reason") or (macro or {}).get("reason") or "本轮无重大利空")),
