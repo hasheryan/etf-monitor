@@ -140,7 +140,7 @@ padding-top:8px;margin-top:auto}
 .lc-lines span{color:inherit}
 /* v12.2：总控横幅压缩成细长提示条，不遮挡核心数据 */
 .master-banner{border-radius:10px;padding:8px 16px;margin:4px 0 8px;text-align:center;
-font-size:15px;font-weight:650;letter-spacing:.3px;line-height:1.3;color:#FFFFFF!important;
+font-size:15px;font-weight:650;letter-spacing:.3px;line-height:1.2;color:#FFFFFF!important;
 box-shadow:0 2px 10px rgba(0,0,0,.22)}
 .master-banner *{color:#FFFFFF!important}
 .master-banner.red{background:linear-gradient(90deg,#C23A32,#8E2622);border:1px solid rgba(255,92,92,.6)}
@@ -166,6 +166,17 @@ letter-spacing:.2px;margin-left:2px}
 .ovboard .ov-num.flat{color:var(--muted)!important}
 .ovboard .ov-fail{color:var(--muted);font-size:13px;font-weight:500;letter-spacing:.2px}
 /* v12.3 折叠面板：紧凑分块 HTML 卡片，取代后台日志式纯文字堆砌 */
+.trackcards{display:flex;flex-wrap:wrap;gap:10px;margin:4px 0 10px}
+.track-card{border:1px solid var(--line);border-radius:14px;background:var(--panel);
+padding:12px 14px;flex:1 1 320px;min-width:280px}
+.track-card.green{border-color:rgba(34,197,139,.45)}
+.track-card.yellow{border-color:rgba(255,201,77,.4)}
+.track-card .tc-head{display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+.track-card .tc-title{font-size:13px;font-weight:650}
+.track-card .tc-badge{margin-left:auto;font-size:10px;color:var(--muted);
+border:1px solid var(--line);border-radius:999px;padding:3px 8px}
+.track-card .tc-reason{font-size:12px;line-height:1.5;color:var(--txt)}
+.track-card .tc-lines{font-size:11px;line-height:1.7;color:var(--muted);margin-top:6px}
 .logcards{display:flex;flex-direction:column;gap:10px;margin:2px 0 4px}
 .logcard{border:1px solid var(--line);border-radius:12px;background:var(--panel2);
 padding:10px 14px 12px;box-shadow:0 2px 12px rgba(0,0,0,.16)}
@@ -509,7 +520,17 @@ def _market(symbol):
     ff = bot.attach_fund_history(
         ff, safe(bot.fetch_fund_history, c, bot.StateStore(c)) or {}, c)
     ov = safe(bot.fetch_overseas, c) or {}
-    return snap, minutes, bars, aux, ff, ov
+    # v14：动态共振 / 量价估算 / 数据新鲜度 / 折溢价 / 唯一轨道裁决，同样受 60 秒缓存保护
+    try:
+        _s13, _d13 = _macro_info()
+    except Exception:
+        _s13 = {}
+    _st13 = bot.StateStore(c)
+    _v13 = safe(lambda: bot.build_v13_context(
+        c, snap=snap, minutes=minutes, bars=bars, ov=ov, sent=_s13, store=_st13,
+        extra={"regime": bot.resolve_regime(c, bars, store=_st13),
+               "position": (_st13.get("position", {}) or {})})) or {}
+    return snap, minutes, bars, aux, ff, ov, _v13
 
 
 cfg = bot.load_config()
@@ -521,7 +542,7 @@ pos = state.get("position") or {}
 pos = pos if isinstance(pos, dict) else {}
 qty, cost, cash = int(bot.safe_float(pos.get("qty"))), bot.safe_float(pos.get("cost")), bot.safe_float(pos.get("cash"))
 eng = _engine()
-snap, minutes, bars, aux, ff, ov = _market(str(cfg.get("symbol")))
+snap, minutes, bars, aux, ff, ov, v13ctx = _market(str(cfg.get("symbol")))
 if not snap:
     cached = state.get("last_snapshot") or {}
     if isinstance(cached, dict) and cached.get("price"):
@@ -551,6 +572,8 @@ mctx = dict(mctx, regime=reg, gap=gap)
 sent_u, daily_u = _macro_info()                          # 情绪扫描 + 盘前日报（缓存）
 macro = bot.build_macro_risk(cfg, snap, sent_u, overseas=ov)
 mctx = dict(mctx, macro_risk=macro)
+# v13 完整升级上下文：与后台 run_once 共用 build_v13_context，UI / 裁决同源
+mctx = dict(mctx, **(v13ctx if isinstance(v13ctx, dict) else {}))
 ev = bot.evaluate(snap if price > 0 else None, minutes, pos, cfg,
                   rules.decide_phase(state, cfg), market_context=mctx)
 # v8：把「最终建议买入金额」注入买点，供规则层做 3000 元最小金额裁决与界面提示
@@ -778,6 +801,11 @@ _ovitems = [("🌍 隔夜SOX", "sox_pct"), ("🇺🇸 纳指期指", "nq_pct"),
             ("🇰🇷 韩国KOSPI", "kospi_pct")]
 
 
+def _ov_num_small(v, size=18):
+    """折叠日志阈值明细专用：同样放大加粗 + 红涨绿跌，但独立 class 不与看板数字混计。"""
+    return _ov_num(v, size).replace('class="ov-num ', 'class="ov-thr-num ')
+
+
 def _ovitem(label, key):
     """获取失败或无数值时只显示灰色「获取失败」，绝不显示缓存/错误数值。"""
     if str(_ovstatus.get(key) or "") == "failed" or _ovv.get(key) is None:
@@ -973,6 +1001,69 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
         _ovrows.append(_row("高危风控静默（仅 UI）", '<span class="mini">%s 触发 ｜ '
                             '风控状态变化已取消微信推送，不占额度</span>'
                             % esc(str(_hs.get("at") or ""))))
+    # ── v13：动态共振阈值明细（每品种：今日动态阈值 / 固定极值 / 当前值 / 是否参与共振） ──
+    _m13 = _tr.get("v13_macro") if isinstance(_tr, dict) else None
+    if isinstance(_m13, dict) and _m13:
+        _ovrows.append(_row("动态共振口径（v13）", '<span class="mini">%s</span>' % esc(
+            "20日波动率 × %.1f，钳制 %.1f%%~%.1f%%；样本不足回退保守固定阈值；"
+            "隔夜SOX 10:00 后不参与共振与盘中降级"
+            % (bot.safe_float((_m13.get("dyn") or {}).get("multiplier"), 2.5),
+               bot.safe_float((_m13.get("dyn") or {}).get("min"), 1.5),
+               bot.safe_float((_m13.get("dyn") or {}).get("max"), 5.0)))))
+        for _d in (_m13.get("details") or []):
+            _ovrows.append(_row("　%s" % _d["label"],
+                '%s <span class="mini">动态共振 -%.2f%% ｜ 极值 %s ｜ %s%s ｜ 样本 %d/%d ｜ %s</span>'
+                % (_ov_num_small(_d["current"], 18),
+                   abs(bot.safe_float(_d["dyn_threshold"])),
+                   ("%.1f%%" % _d["extreme_threshold"]) if _d.get("extreme_threshold") else "—",
+                   "参与共振" if _d["participate"] else "不参与共振",
+                   "（已触发）" if _d["resonance"] else "",
+                   int(bot.safe_float(_d.get("samples"))), int(bot.safe_float(_d.get("window"), 20)),
+                   esc(_d.get("note") or ""))))
+        if (_m13.get("dyn") or {}).get("fallback"):
+            _ovrows.append(_row("阈值回退提示", '<span class="warn">%s</span>' % esc(
+                rules.V13_SAMPLE_NOTE + "：" + "、".join(
+                    rules.V13_LABELS[k] for k in (_m13["dyn"].get("fallback_keys") or [])))))
+        _ovrows.append(_row("外围风控结论（v13 动态）", esc(
+            "%s ｜ %s" % (_cons_label, str(_m13.get("reason") or ""))[:260])))
+    # ── v13：量价估算口径 + 数据新鲜度 ──
+    _vp13 = _tr.get("v13_volprice") if isinstance(_tr, dict) else None
+    if isinstance(_vp13, dict) and _vp13:
+        _ovrows.append(_row("量价估算口径（v13）", '<span class="mini">%s</span>' % esc(
+            str(_vp13.get("basis") or rules.V13_BASIS_CUM))))
+        for _n in ((_vp13.get("same_period") or {}).get("notes") or []):
+            _ovrows.append(_row("　同时段比较明细", '<span class="mini">%s</span>' % esc(str(_n))))
+        _ovrows.append(_row("量价三态 / 红灯计时", '<span class="mini">%s ｜ 红灯已连续 %.0f/%.0f 分钟 ｜ %s</span>'
+            % (esc(str(_vp13.get("level") or "")), bot.safe_float(_vp13.get("red_minutes")),
+               bot.safe_float(_vp13.get("persist"), 10), esc(rules.V13_VP_NOTE))))
+    _fr13 = _tr.get("v13_freshness") if isinstance(_tr, dict) else None
+    if isinstance(_fr13, dict) and _fr13:
+        for _n in (_fr13.get("notes") or []):
+            _ovrows.append(_row("　数据新鲜度", '<span class="mini">%s</span>' % esc(str(_n))))
+    _t13 = (ruled["market_context"].get("v13_tracks") or {}) if isinstance(ruled, dict) else {}
+    if _t13:
+        _ovrows.append(_row("唯一轨道时间", '<span class="mini">%s</span>' % esc(
+            str((_t13.get("windows") or {}).get("label") or ""))))
+        for _key, _lab in (("track1", "轨道一·缩量回踩（唯一轨道）"),):
+            _t = _t13.get(_key) or {}
+            _ovrows.append(_row("　%s" % _lab,
+                '<span class="%s">%s</span> <span class="mini">%s</span>'
+                % ("ok" if _t.get("allowed") else "warn",
+                   "可执行" if _t.get("allowed") else "静默", esc(str(_t.get("reason") or "")[:220]))))
+            _bad = [c["name"] for c in (_t.get("checks") or []) if not c.get("ok")]
+            if _bad:
+                _ovrows.append(_row("　未满足条件", '<span class="mini">%s</span>' % esc("、".join(_bad)[:240])))
+        _lk = _t13.get("lock") or {}
+        _ovrows.append(_row("当日确认状态", '<span class="mini">%s</span>' % esc(str(_lk.get("reason") or ""))))
+        _pl1 = (_t13.get("track1") or {}).get("plan") or {}
+        _ovrows.append(_row("　位置过滤（离今日低点涨幅）", '<span class="mini">当前 +%.2f%% ｜ '
+            '早段 0.5%%~1.5%%（当日涨幅<3%%）｜ 尾盘 >0.5%%~2.0%% ｜ 超过上限不追；窗口 %s</span>'
+            % (bot.safe_float(_pl1.get("bounce_pct")), esc(str(_pl1.get("window") or "未进入")))))
+        _ovrows.append(_row("　同时段量价口径", '<span class="mini">%s ｜ 严禁用当天累计成交量 / 20日全天均量直接比较</span>'
+            % esc(str(_pl1.get("basis") or rules.V13_BASIS_CUM))))
+    _ovrows.append(_row("Server酱额度守护（v14）",
+        '<span class="mini">仅买卖信号 / 首次高危静默 / 连续断连告警；30 分钟冷却；每日 ≤5 条；'
+        '达上限仅本地记录不调用 API；不推日报 / 新闻扫描 / 风控状态变化</span>'))
     _ovrows.append(_row("新闻情绪扫描结果（仅 UI）",
                         '<span class="mini">%s ｜ 刹车 %s ｜ 已取消微信推送</span>'
                         % (esc(str((macro or {}).get("scan_reason") or (macro or {}).get("reason") or "本轮无重大利空")),
@@ -1042,7 +1133,11 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
     st.markdown('<div class="logcards">%s</div>' % (
         _card("1", "数据源抓取结果", "外围水温 · 红涨绿跌", _ovrows) +
         _card("2", "结构计算过程", "止损 / 仓位 / 防追跌", _srows) +
-        _card("3", "资金流计算过程", "否决器 / 方向闸门", _frows)),
+        _card("3", "资金流计算过程", "否决器 / 方向闸门", _frows) +
+        _card("4", "v14 风控明细", "动态共振 / 量价 / 唯一轨道 / 新鲜度",
+              [_row("量价估算（非真实主力资金）", '<span class="mini">%s</span>' % esc(rules.V13_VP_NOTE)),
+               _row("折叠日志说明", '<span class="mini">每个品种的今日动态共振阈值 / 固定极值阈值 / 当前值 / '
+                    '是否参与共振见上方「数据源抓取结果」卡片；日志明确标注同时段比较口径</span>')])),
         unsafe_allow_html=True)
 
 st.markdown('<div class="section">02 / 交互式图表</div>', unsafe_allow_html=True)
@@ -1109,6 +1204,116 @@ with st.form("position_form", border=False):
             _err("保存失败：" + esc(e))
 st.caption("⚙️ 以损定量的「允许单笔最大亏损金额」固定读取 config.json 的 max_loss_per_trade（当前 %s 元），界面不提供该输入框；改风险参数请编辑配置文件或 Streamlit Secrets。"
            % fm(bot.safe_float(cfg.get("max_loss_per_trade"), 100.0)))
+
+# ─────────────────────────────────────────────────────────────────────────
+# 03-B / 唯一轨道交易计划与信号—持仓绑定（所有买卖仍由人工在券商APP确认）
+# ─────────────────────────────────────────────────────────────────────────
+st.markdown('<div class="section">03-B / 唯一轨道「缩量回踩低吸」交易计划与持仓绑定（人工确认，系统绝不自动下单）</div>',
+            unsafe_allow_html=True)
+_t13 = ruled["market_context"].get("v13_tracks") or {}
+_t13 = _t13 if isinstance(_t13, dict) else {}
+_w13 = _t13.get("windows") or {}
+_lk13 = _t13.get("lock") or {}
+st.caption("⏱ " + esc(str(_w13.get("label") or "唯一轨道时间未就绪")) + " ｜ 当日确认状态：" +
+           esc(str(_lk13.get("reason") or "未确认")))
+_cards13 = []
+for _k, _lab, _tag in (("track1", "轨道一 · 缩量回踩低吸（唯一轨道）", rules.TRACK1_TAG),):
+    _t = _t13.get(_k) or {}
+    _pl = _t.get("plan") or {}
+    _bad = [c["name"] for c in (_t.get("checks") or []) if not c.get("ok")]
+    _cards13.append(
+        '<div class="track-card %s"><div class="tc-head"><span class="tc-ico">%s</span>'
+        '<span class="tc-title">%s</span><span class="tc-badge">%s</span></div>'
+        '<div class="tc-reason">%s</div><div class="tc-lines">%s</div></div>'
+        % ("green" if _t.get("allowed") else "yellow", "🟢" if _t.get("allowed") else "⏸",
+           esc(_lab), esc(str(_t.get("tag") or _tag)),
+           esc(str(_t.get("reason") or "")[:260]),
+           "<br>".join(esc(x) for x in [
+               "建议金额 %s 元 ｜ 触发价 %.4f ｜ VWAP %.4f" % (
+                   fm(bot.safe_float(_pl.get("amount"))), bot.safe_float(_pl.get("price")),
+                   bot.safe_float(_pl.get("vwap"))),
+               "冻结结构止损线 %.4f ｜ 止损空间 %.2f%% ｜ 止盈线 %.4f（%+.1f%%）"
+               % (bot.safe_float(_pl.get("frozen_stop_line")),
+                  bot.safe_float(_pl.get("stop_space_pct")),
+                  bot.safe_float(_pl.get("take_profit_line")),
+                  bot.safe_float(_pl.get("take_profit_pct"))),
+               "离今日低点 +%.2f%% ｜ 窗口 %s ｜ 早段 0.5%%~1.5%% / 尾盘 >0.5%%~2.0%%（超过上限不追）"
+               % (bot.safe_float(_pl.get("bounce_pct")), str(_pl.get("window") or "未进入")),
+               "未满足条件：" + ("、".join(_bad)[:220] if _bad else "无"),
+           ])))
+st.markdown('<div class="trackcards">%s</div>' % "".join(_cards13), unsafe_allow_html=True)
+
+# 待确认交易计划（信号触发时只生成计划，等待人工在券商APP确认）
+_ps13 = bot.trade_plan_state(store, rules.now_cn(), cfg)
+_pending13 = [x for x in (_ps13.get("plans") or []) if x.get("status") in ("pending", "pushed")]
+st.markdown('<div class="pnl"><div class="label">待确认交易计划（%d）｜ 写入 Supabase，等待人工确认</div>'
+            '<div class="sub">信号仅生成待确认计划；【确认已买入】后绑定持仓并当天不再重复建仓；【忽略/放弃】可解锁</div></div>'
+            % len(_pending13), unsafe_allow_html=True)
+if _pending13:
+    st.markdown("".join(
+        '<div class="logs"><b>%s</b> · %s ｜ %s ｜ 建议 %s 元 ｜ 触发价 %.4f ｜ 冻结止损 %.4f ｜ 止盈 %.4f ｜ %s</div>'
+        % (esc(str(x.get("at") or "")[5:19]), esc(str(x.get("tag") or "")),
+           esc(str(x.get("status") or "")), fm(bot.safe_float(x.get("amount"))),
+           bot.safe_float(x.get("trigger_price")), bot.safe_float(x.get("frozen_stop_line")),
+           bot.safe_float(x.get("take_profit_line")), esc(str(x.get("plan_id") or "")))
+        for x in _pending13[-6:]), unsafe_allow_html=True)
+    with st.form("v13_confirm_form", border=False):
+        _a13, _b13, _c13 = st.columns([2, 1, 1])
+        with _a13:
+            _pid13 = st.selectbox("选择待确认交易计划",
+                                  [x["plan_id"] for x in _pending13])
+        with _b13:
+            _fp13 = st.number_input("实际成交价（元）", 0.0, 100000.0,
+                                    float(price or 1.0), 0.001, "%.4f")
+        with _c13:
+            _fq13 = st.number_input("实际买入份数", 0, 100_000_000, 100, 100, "%d")
+        _force13 = st.checkbox("人工强制记录（实际成交价导致风控不达标时仍记录为人工强制单）", value=False)
+        _x13, _y13 = st.columns(2)
+        with _x13:
+            _go13 = st.form_submit_button("✅ 确认已买入", **_sub())
+        with _y13:
+            _skip13 = st.form_submit_button("↩ 忽略 / 放弃本次", **_btn())
+    if _go13:
+        _r13 = bot.confirm_trade_plan(cfg, store, _pid13, _fp13, _fq13, force=_force13)
+        if _r13.get("ok"):
+            _ok("✅ " + esc(str(_r13.get("message"))) + " ｜ " + esc(str(_r13.get("note") or "")))
+            st.rerun()
+        else:
+            _warn("⚠️ " + esc(str(_r13.get("message"))))
+    if _skip13:
+        _r13 = bot.ignore_trade_plan(cfg, store, _pid13)
+        (_ok if _r13.get("ok") else _warn)("↩ " + esc(str(_r13.get("message"))))
+        st.rerun()
+else:
+    st.caption("当前无待确认交易计划。信号触发后在此显示，需人工在券商APP成交并点击【确认已买入】。")
+
+# 持仓卡片：轨道标签 / 成本 / 份数 / 冻结止损 / 止盈 / 可用底仓 / 今日冻结份数
+_bv13 = bot.bound_position_view(store, pos, cfg)
+st.markdown('<div class="gate">'
+            '<div class="g-item"><span class="g-k">🏷 轨道标签 / 成本 / 份数</span>'
+            '<span class="g-v">%s ｜ 成本 %.4f ｜ 总份数 %s ｜ 波段仓 %s ｜ 人工强制 %s</span></div>'
+            '<div class="g-item"><span class="g-k">🧱 冻结结构止损线 / 当前对应止盈线</span>'
+            '<span class="g-v">%.4f ｜ %.4f（%+.1f%%）｜ 绝对底线 %+.1f%%</span></div>'
+            '<div class="g-item"><span class="g-k">🔒 可用做T底仓 / 今日冻结份数</span>'
+            '<span class="g-v">%s 份 ｜ %s 份（T+1 冻结，不能拿来平T）</span></div>'
+            '<div class="g-verdict ok">%s</div></div>'
+            % (esc(str(_bv13["label"])), bot.safe_float(_bv13["cost"]),
+               format(int(_bv13["qty"]), ","), format(int(_bv13["band_qty"]), ","),
+               "是" if _bv13["forced"] else "否",
+               bot.safe_float(_bv13["frozen_stop_line"]),
+               bot.safe_float(_bv13["take_profit_line"]),
+               bot.safe_float(_bv13["take_profit_pct"]),
+               bot.safe_float(_bv13["abs_stop_pct"]),
+               format(int(_bv13["available_t_base_qty"]), ","),
+               format(int(_bv13["frozen_today_qty"]), ","),
+               esc(str(_bv13["sell_rules"]["label"]) + " 卖出规则")),
+            unsafe_allow_html=True)
+st.caption("📌 卖出提醒严格按绑定轨道：" + esc("；".join(_bv13["notes"])) +
+           " ｜ " + esc(str(_bv13["split_note"])) + " ｜ " + esc(str(_bv13["t_plus_one_note"])))
+if st.button("🔓 清仓 / 止损后解绑（恢复空仓状态）", **_btn()):
+    _u13 = bot.release_binding(cfg, store, reason="人工清仓")
+    _ok("🔓 " + esc(str(_u13.get("message"))))
+    st.rerun()
 
 st.markdown('<div class="section">04 / 做T账本（今日差价精算）</div>', unsafe_allow_html=True)
 ledger = state.get("t_ledger") or []

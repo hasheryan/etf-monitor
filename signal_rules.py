@@ -164,7 +164,7 @@ BANNER_BLIND = "🚫 数据获取失败，强制静默（含建仓与正T低吸�
 # 由数据层 fetch_fundflow() 明确确认并写入 closed / market_phase，规则层只认该契约字段。
 FUND_CLOSED_OK = "已收盘 / 非交易时段：资金流接口按时段正常关闭（非盘中数据盲区），不触发强制静默"
 # ══════════════════════════════════════════════════════════════════
-# v12.4：外围「极值触发 + 共振触发」双轨判定（纯计算、不联网、不看交易时段）
+# v12.4：外围「极值触发 + 共振触发」双机制判定（纯计算、不联网、不看交易时段）
 #   修复 v12.3 致命 Bug：卡片1 原读 overseas_tier()，而它带 10:00-14:50 时间窗口，
 #   收盘后 / 盘前一律 level="off" → 外围 -5% 暴跌却显示绿灯「环境安全」。
 #   本组判定只看「有没有涨跌幅数据」（含 last_close 最后收盘价），有数据就裁决，
@@ -187,7 +187,7 @@ CONS_LABELS = {"sox_pct": "隔夜SOX", "nq_pct": "纳指期指", "nvda_pct": "�
                "nikkei_pct": "日经225", "kospi_pct": "韩国KOSPI",
                "sox_fut_pct": "费半期指"}
 LIGHT_NOTE = (
-    "🚦 三态红绿灯总控（v12.4）：【宏观与外围】采用「极值 + 共振」双轨：极值="
+    "🚦 三态红绿灯总控（v12.4）：【宏观与外围】采用「极值 + 共振」双机制：极值="
     "费半期指/英伟达/隔夜SOX 跌>6.0% 或 日经/KOSPI 跌>5.0%；共振="
     "SOX隔夜>3.0% / 纳指期指>2.0% / 英伟达>3.5% / 日经>2.5% / KOSPI>2.5% 中≥2项；"
     "叠加国内新闻情绪 < -0.8 红灯；仅 1 项共振触发或费半中等跌幅或情绪 -0.8~-0.5 黄灯。"
@@ -340,7 +340,7 @@ def _cons_le(v, thr):
 
 
 def overseas_consensus(ov, cfg=None, fstat=None, locked=False, now=None):
-    """v12.4 外围红灯/黄灯/绿灯「极值 + 共振」双轨裁决（纯计算、不联网）。
+    """v12.4 外围红灯/黄灯/绿灯「极值 + 共振」双机制裁决（纯计算、不联网）。
 
     红灯（满足其一即红灯）：
       ① 极值（单兵核弹）：费半期指/英伟达/隔夜SOX 跌破 ext_us(-6.0%)，
@@ -684,7 +684,7 @@ def overseas_gate(mr, cfg, now=None, mctx=None, sess=None):
 
 def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=None,
                    fundflow=None, sess=None, overseas_vol=None, now=None,
-                   high_locked=False):
+                   high_locked=False, vp13=None, macro13=None, freshness=None):
     """v12 三态红绿灯风控总控（纯计算、不联网、不读写状态）。
 
     三张卡的级别 + 总控横幅 + 信号管控结论一次算出，UI 与 apply_rules 共用同一份结果，
@@ -726,7 +726,7 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     night = ov.get("night") if isinstance(ov.get("night"), dict) else {}
     live = ov.get("live") if isinstance(ov.get("live"), dict) else {}
 
-    # ── 卡片1：宏观与外围风控（v12.4「极值 + 共振」双轨，与交易时段彻底解耦） ──
+    # ── 卡片1：宏观与外围风控（v12.4「极值 + 共振」双机制，与交易时段彻底解耦） ──
     # 旧版直接读 overseas_tier() 的 high/degrade，而该函数带 10:00-14:50 时间窗口，
     # 收盘后 / 盘前一律 level="off" → 卡片显绿灯、总控显「环境安全」，与折叠面板里
     # 已经算出的 -5% 外围暴跌完全脱节（致命 Bug）。改为读 overseas_consensus()：
@@ -868,6 +868,24 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
          "已拦截" if cg["blocked"] else "通过" if cg["checked"] else "数据不可得，跳过"),
     ]
 
+    # ── v13 语义覆盖（实际产品链路 app.py / run_once 恒定注入，旧调用不注入则沿用旧语义） ──
+    # 卡片1 = 动态共振阈值 + 固定极值 + 新闻情绪；卡片2 = 量价估算（放弃主力资金流接口）。
+    if isinstance(macro13, dict) and macro13:
+        c1_level = macro13.get("level") or c1_level
+        c1_hits = list(macro13.get("hits") or [])
+        c1_reason = str(macro13.get("reason") or c1_reason)
+        c1_lines = list(macro13.get("lines") or [])
+        if macro13.get("suspended"):
+            failed_labels = []
+    if isinstance(vp13, dict) and vp13:
+        c2_level = vp13.get("level") or c2_level
+        c2_hits = list(vp13.get("hits") or [])
+        c2_reason = str(vp13.get("reason") or c2_reason)
+        c2_lines = list(vp13.get("lines") or [])
+        # v13 起不再有「主力净额不可用」的黄灯口径，改为量价盲区防守
+        fund_blind = bool(vp13.get("missing"))
+        fund_degrade = bool(fund_blind)
+
     def _card(key, title, level, reason, hits, lines):
         return {"key": key, "title": title, "level": level,
                 "icon": LIGHT_ICON[level], "label": LIGHT_LABEL[level],
@@ -877,7 +895,8 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
 
     cards = [
         _card("macro", "宏观与外围风控", c1_level, c1_reason, c1_hits, c1_lines),
-        _card("fund", "主力资金", c2_level, c2_reason, c2_hits, c2_lines),
+        _card("fund", "量价估算（风控压力表）" if isinstance(vp13, dict) and vp13 else "主力资金",
+              c2_level, c2_reason, c2_hits, c2_lines),
         _card("structure", "结构防跌", c3_level, c3_reason, c3_red, c3_lines),
     ]
     any_red = any(c["red"] for c in cards)
@@ -889,9 +908,17 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     # 「🚫 今日买入信号已暂停」；只有红灯不是由外围跌幅触发、而是纯「数据盲区」引起时
     # 才使用盲区专用文案。绝不出现「外围暴跌却显示环境安全」的荒谬状态。
     # v12.8：主力资金获取失败已降级黄灯（不再静默），data_blind 只认外围接口失败
-    data_blind = bool(failed_labels)
-    _real_drop_red = any(("极值触发" in str(h) or "共振下跌" in str(h))
-                         for h in cons["red_hits"])
+    data_blind = (bool(failed_labels) or bool(isinstance(macro13, dict) and macro13.get("blind"))) \
+        if not (isinstance(macro13, dict) and macro13.get("suspended")) else False
+    # v14：产品链路恒注入 macro13，以它的红命中来源为准；纯「数据盲区防守」不算真实跌幅，
+    # 横幅应显示 BANNER_BLIND（数据获取失败，强制静默），而不是「外围暴跌」文案。
+    if isinstance(macro13, dict) and macro13:
+        _mred = "；".join(str(h) for h in (macro13.get("red_hits") or []))
+        _real_drop_red = any(k in _mred for k in ("固定极值", "动态共振", "共振", "情绪"))
+    else:
+        _real_drop_red = any(("极值触发" in str(h) or "共振下跌" in str(h) or
+                              "固定极值" in str(h) or "动态共振" in str(h))
+                             for h in cons["red_hits"])
     if data_blind and overall == LIGHT_RED and not _real_drop_red:
         banner_text = BANNER_BLIND
 
@@ -902,8 +929,10 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
                             "text": "极度地量（量能 < 20 日均量 40%）"}
         checks["above_vwap"] = {"ok": bool(s.get("above_vwap_always")) and strict_above,
                                 "text": "价格严格运行在 VWAP 上方"}
-        checks["fund_inflow"] = {"ok": bool(net is not None and net > 0),
-                                 "text": "主力资金净流入"}
+        if not (isinstance(vp13, dict) and vp13):
+            # v13 已放弃主力资金流接口，宏观黄灯不再要求「主力资金净流入」
+            checks["fund_inflow"] = {"ok": bool(net is not None and net > 0),
+                                     "text": "主力资金净流入"}
     if cards[1]["yellow"]:
         # v12.8 卡片2 黄灯：A 股自身须「极度缩量 + 结构脱离今日前低」才允许发买点
         checks.setdefault("vol_40", {"ok": bool(vol.get("shrink_40")),
@@ -923,6 +952,20 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
         "degrade_missing": missing,
         "env_tag": ENV_STRESS_TAG if (any_yellow and not any_red) else "",
     }
+    # v13 共享风控：量价红灯静默所有空仓建仓与正T低吸；量价黄灯暂停所有空仓建仓，
+    # 正T低吸仅限有底仓 + 同时段极度缩量 + 结构止跌，推送附【量价弱势·仅做T】。
+    if isinstance(vp13, dict) and vp13:
+        _vpc = vp13.get("control") or {}
+        control["block_buy_point"] = bool(control["block_buy_point"] or _vpc.get("block_entry"))
+        control["block_t_buy"] = bool(control["block_t_buy"] or _vpc.get("block_t_buy"))
+        control["vp_tag"] = str(_vpc.get("t_buy_tag") or "")
+        control["vp_t_buy_requires"] = list(_vpc.get("t_buy_requires") or [])
+        control["vp_level"] = vp13.get("level")
+        control["allow_t_sell"] = bool(_vpc.get("allow_t_sell", True))
+        control["allow_stop"] = bool(_vpc.get("allow_stop", True))
+    control["macro_level"] = (macro13.get("level") if isinstance(macro13, dict) and macro13
+                              else cards[0]["level"])
+    control["v13_suspended"] = bool(isinstance(macro13, dict) and macro13.get("suspended"))
     def _ov_val(key, val):
         """failed 项强制 None：UI 只显示灰色「获取失败」，绝不显示旧缓存数字。"""
         return None if str(fstat.get(key) or "") == "failed" else val
@@ -941,8 +984,12 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
              (banner_text, "、".join(red_names) or "无", "、".join(yel_names) or "无")]
     if data_blind:
         notes.append("外围数据盲区防守：" + DATA_BLIND_MSG + "（禁止一切买入）")
-    if fund_degrade:
+    if fund_degrade and not (isinstance(vp13, dict) and vp13):
         notes.append("主力资金降级黄灯：" + FUND_DEGRADE_MSG + "（须极度缩量 + 结构脱离今日前低）")
+    if isinstance(vp13, dict) and vp13 and vp13.get("missing"):
+        notes.append("量价估算盲区防守：核心行情缺失 → 黄灯，暂停所有空仓建仓（严禁用旧缓存冒充正常）")
+    if isinstance(vp13, dict) and vp13 and vp13.get("red"):
+        notes.append("量价红灯（放量下跌）：强制静默所有空仓建仓与正T低吸，允许反T高抛与止损提醒")
     if control["degrade_require"] and not degrade_ok:
         notes.append("黄灯苛刻条件未满足：" + "、".join(missing))
     return {"cards": cards, "card1": cards[0], "card2": cards[1], "card3": cards[2],
@@ -958,6 +1005,9 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
             "fund_red_threshold": f_red_thr, "fund_yellow_threshold": f_yel_thr,
             "fund_phase": str(ff.get("phase_label") or ""),
             "overseas_tier": tier, "overseas_consensus": cons,
+            "v13_macro": macro13 if isinstance(macro13, dict) else None,
+            "v13_volprice": vp13 if isinstance(vp13, dict) else None,
+            "v13_freshness": freshness if isinstance(freshness, dict) else None,
             "chase_guard": cg, "score": score,
             "main_net": net, "below_vwap": below_vwap,
             "red_names": red_names, "yellow_names": yel_names, "notes": notes}
@@ -1155,7 +1205,7 @@ def tail_confirm(sess, cfg, metrics=None):
     s = sess if isinstance(sess, dict) else session_snapshot()
     price, low = s["price"], s["day_low"]
     if price <= 0 or low <= 0:
-        return False, "当日绝对最低点不可得，尾盘确认不通过（保守静默）"
+        return False, "当日绝对最低点不可得，尾盘窗口确认不通过（保守静默）"
     if price < low:
         return False, "现价 %.4f 已跌破当日绝对最低点 %.4f" % (price, low)
     if int(_as_float(cfg.get("tail_require_above_low", 1), 1)) == 1 and price <= low:
@@ -1163,7 +1213,7 @@ def tail_confirm(sess, cfg, metrics=None):
     m = metrics if isinstance(metrics, dict) else {}
     for k in ("不破前30分钟低点", "5分钟缩量至50%以下"):
         if k in m and isinstance(m[k], bool) and not m[k]:
-            return False, "基础条件「%s」未满足，尾盘确认不通过" % k
+            return False, "基础条件「%s」未满足，尾盘窗口确认不通过" % k
     return True, "现价 %.4f 未跌破当日绝对最低点 %.4f，尾盘企稳确认通过" % (price, low)
 
 
@@ -1605,7 +1655,9 @@ def direction_gate(market_context, cfg, phase_ctx=None, session=None, now=None):
     traffic = traffic_lights(cfg, market_context=mc, macro_risk=mr,
                              overseas=mr.get("overseas"),
                              fundflow=mc.get("fundflow"), sess=sess,
-                             overseas_vol=mc.get("overseas_vol"), now=now)
+                             overseas_vol=mc.get("overseas_vol"), now=now,
+                             vp13=mc.get("vp13"), macro13=mc.get("macro13"),
+                             freshness=mc.get("freshness"))
     # v12.4 尾盘解锁：卡片1 已降级为黄灯时，同步解除 v10「当日高危锁定」的静默，
     # 改为苛刻放行；否则会出现「界面黄灯、后台仍禁止买入」的新脱节。
     _cons = traffic.get("overseas_consensus") if isinstance(traffic, dict) else {}
@@ -1760,6 +1812,67 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
     # ── v12 三态红绿灯总控摘要（后台日志可见，UI 与实际裁决同源） ──
     for n in tr["notes"]:
         notes.append(str(n))
+    # ── v14 共享风控 + 唯一轨道裁决（与 UI 同源，避免「显示绿灯却静默」） ──
+    _v13 = (market_context or {}).get("v13_tracks") if isinstance(market_context, dict) else None
+    _v13 = _v13 if isinstance(_v13, dict) else {}
+    _sh = _v13.get("shared") if isinstance(_v13.get("shared"), dict) else {}
+    _t1 = _v13.get("track1") or {}
+    if _v13:
+        notes.append("唯一轨道（缩量回踩）：" + _t1.get("reason", "")[:160])
+        for n in (_sh.get("notes") or [])[:4]:
+            notes.append("共享风控：" + str(n))
+        if _sh.get("block_entry"):
+            kept = []
+            for s in band:
+                if str(s.get("type")) == "buy_point":
+                    why = "v13 共享风控：暂停所有空仓建仓（任一红灯 / 量价黄灯 / 宏观黄灯）"
+                    notes.append(why)
+                    vetoes.append({"type": "buy_point", "by": "v13_shared", "reason": why})
+                else:
+                    kept.append(s)
+            band = kept
+        if _sh.get("block_t_buy"):
+            out_t_pre = []
+            for s in (t_signals or []):
+                if isinstance(s, dict) and str(s.get("type")) == "t_buy":
+                    why = "v13 共享风控：任一红灯 → 静默正T低吸（反T高抛与止损提醒仍放行）"
+                    notes.append(why)
+                    vetoes.append({"type": "t_buy", "by": "v13_shared", "reason": why})
+                else:
+                    out_t_pre.append(s)
+            t_signals = out_t_pre
+        # 轨道标签：把待确认计划的轨道标签挂到放行的买点上
+        _pending = [_t1] if _t1.get("allowed") else []
+        if _pending and band:
+            for s in band:
+                if str(s.get("type")) == "buy_point":
+                    s["track_tag"] = _pending[0].get("tag")
+                    s["track"] = (_pending[0].get("plan") or {}).get("track")
+                    s["track_plan"] = _pending[0].get("plan")
+        # 量价黄灯下正T低吸仅限有底仓 + 极度缩量 + 结构止跌，推送附【量价弱势·仅做T】
+        if _sh.get("vp_weak"):
+            for s in (t_signals or []):
+                if isinstance(s, dict) and str(s.get("type")) == "t_buy":
+                    s["vp_tag"] = _sh.get("vp_tag") or VP_WEAK_TAG
+                    s["vp_requires"] = ["有可做T底仓", "同时段极度缩量", "结构止跌"]
+        if _sh.get("macro_stress"):
+            for s in (t_signals or []):
+                if isinstance(s, dict):
+                    s["env_tag"] = _sh.get("env_tag") or ENV_STRESS_TAG
+        # v13 起宏观灯统一由 v13_macro 裁决；旧的 v10 分级联动闸门退居展示，
+        # 不再越权否决（避免 10:00-14:50 旧窗口与动态共振阈值冲突）。
+        ov = dict(ov, enabled=False, block_all_buy=False, high=False, degrade=False,
+                  degrade_require=False, degrade_ok=True)
+        # v14 唯一轨道条件已统一覆盖：旧 v7 买点分级 / 尾盘窗口确认 / 逼空 / 跳空战术 /
+        # 防动态追跌不再重复否决（保留最小金额与结构防线最终校验作双保险）。
+        mode, win_ok, win_why = "empty", True, "v14 唯一轨道时间窗口已统一裁决"
+        sq, cg = dict(sq, blocked=False), dict(cg, blocked=False)
+        # 黄灯苛刻条件改由 v13 轨道 checks 裁决，旧「极度地量+资金净流入」口径不再误杀
+        tr = dict(tr)
+        tr["control"] = dict(tr["control"], degrade_require=False)
+        tr["degrade_ok"] = True
+    else:
+        _v13 = {}
     # ── v10 外围联动风控（最高优先级，独立于国内情绪） ──
     if ov["enabled"]:
         for n in ov["notes"][:3]:
@@ -1837,9 +1950,10 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
             notes.append("P0.4-B 空仓建仓强制静默：" + win_why)
             vetoes.append({"type": "buy_point", "by": "entry_window", "reason": win_why})
             continue
-        tail_ok, tail_why = tail_confirm(sess, cfg, s.get("metrics"))
+        tail_ok, tail_why = ((True, "v13 轨道条件已统一裁决") if _v13
+                             else tail_confirm(sess, cfg, s.get("metrics")))
         if not tail_ok:
-            notes.append("P0.4-B 尾盘确认未通过：" + tail_why)
+            notes.append("P0.4-B 尾盘窗口确认未通过：" + tail_why)
             vetoes.append({"type": "buy_point", "by": "tail_confirm", "reason": tail_why})
             continue
         if sq["blocked"]:
@@ -1857,6 +1971,9 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
         # ── v8 P0.4-E 跳空自动战术（全自动后台应对，无 UI 警告） ──
         gg = gap_gate(gap_raw, cfg, sess, now=now,
                       reversal={"enabled": g["extreme_reversal"]}, metrics=s.get("metrics"))
+        if _v13:
+            gg = dict(gg, block_entry_morning=False, morning_block_all=False,
+                      require_below_vwap=False, require_vol_shrink=False)
         if gg["block_entry_morning"] or gg["morning_block_all"]:
             why = "跳空防守：早盘强制屏蔽所有建仓信号，建仓推迟至 %s 后" % _clock(gg["entry_open"])
             notes.append("P0.4-E " + why)
@@ -2128,6 +2245,12 @@ def apply_rules(band_signals, t_signals, state, cfg, *, pnl_pct=None, now=None,
                            # ── v12：UI 与实际裁决共用同一份三态结果（防歧义） ──
                            "traffic": tr,
                            "traffic_overall": tr["overall"],
+                           # ── v14 动态共振 / 量价估算 / 唯一轨道 / 新鲜度 ──
+                           "v13_macro": tr.get("v13_macro"),
+                           "v13_volprice": tr.get("v13_volprice"),
+                           "v13_freshness": tr.get("v13_freshness"),
+                           "v13_tracks": _v13 or None,
+                           "v13_shared": _sh or None,
                            # ── v12.6 位置感知 ──
                            "location": dict(_loc), "low_bet": dict(_lb),
                            "location_high": bool(_loc.get("high")),
@@ -2221,3 +2344,517 @@ def describe(state, cfg, *, pnl_pct=None, now=None, market_context=None):
                  cfg.get("t_first_start", "10:00"), cfg.get("t_first_end", "11:30"),
                  cfg.get("t_close_start", "13:00"), cfg.get("t_close_end", "14:45"))]
     return lines
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# v14.0 完整升级（纯计算层，仅标准库，不联网 / 不读写状态）——唯一轨道
+#   ① 宏观与外围动态共振阈值（20日波动率 × 2.5，钳制 1.5%~5.0%，样本不足回退）
+#   ② 主力资金改量价估算（三态互斥全覆盖、同时段量比、红灯连续 10 分钟）
+#   ③ 唯一交易轨道：缩量回踩低吸（早段 / 尾盘位置过滤 + 共享风控）
+#   ④ 信号—持仓绑定（待确认计划 / 确认锁定 / 忽略解锁）
+#   ⑤ 数据时段 / 新鲜度 / 盲区防守
+# ══════════════════════════════════════════════════════════════════════════════
+import math as _math
+
+V13_FALLBACK = {"sox": 0.03, "nq": 0.02, "nvda": 0.035, "nikkei": 0.025, "kospi": 0.025}
+V13_DYN_KEYS = ("sox_pct", "nq_pct", "nvda_pct", "sox_fut_pct", "nikkei_pct", "kospi_pct")
+V13_LABELS = {"sox_pct": "隔夜SOX", "nq_pct": "纳指期指", "nvda_pct": "英伟达夜盘",
+              "sox_fut_pct": "费半期指", "nikkei_pct": "日经225", "kospi_pct": "韩国KOSPI"}
+V13_FALLBACK_KEY = {"sox_pct": "sox", "nq_pct": "nq", "nvda_pct": "nvda",
+                    "sox_fut_pct": "sox", "nikkei_pct": "nikkei", "kospi_pct": "kospi"}
+V13_SAMPLE_NOTE = "样本不足，使用保守固定阈值"
+V13_US_KEYS = ("sox_fut_pct", "nvda_pct")      # 固定极值 6.0%（费半期指 / 英伟达夜盘）
+V13_ASIA_KEYS = ("nikkei_pct", "kospi_pct")    # 固定极值 5.0%（日经225 / 韩国KOSPI）
+V13_VP_NOTE = "量价估算，非真实主力资金，仅作风控压力表"
+V13_BASIS_CUM = "同时段比较：当前累计成交量 / 过去5日同一时刻累计均量的均值"
+V13_BASIS_ROLL = "同时段比较：近20分钟滚动均量 / 过去5日同20分钟均量"
+TRACK1_TAG = "【轨道一·缩量回踩】"
+VP_WEAK_TAG = "【量价弱势·仅做T】"
+
+
+def _v13_std(seq):
+    """样本标准差（序列单位：百分数，如 -1.2 表示 -1.2%）。异常返回 None。"""
+    try:
+        xs = [float(x) for x in (seq or [])
+              if isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and _math.isfinite(float(x))]
+        if len(xs) < 2:
+            return None, len(xs)
+        m = sum(xs) / len(xs)
+        sd = _math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1))
+        return (sd if _math.isfinite(sd) and sd > 0 else None), len(xs)
+    except Exception:
+        return None, 0
+
+
+def dynamic_thresholds(vol_map, cfg=None):
+    """每个品种过去 20 个完整交易日日收益率标准差 × 倍数 → 动态共振阈值（百分数，正数）。
+
+    - 钳制 [macro_dynamic_min, macro_dynamic_max]（默认 1.5% ~ 5.0%，配置以小数给出）。
+    - 样本不足 20 日 / 标准差为 0 或 NaN → 回退固定保守阈值并标注「样本不足，使用保守固定阈值」。
+    返回 {"thresholds":{key:正数阈值}, "detail":{key:{...}}, "fallback_keys":[...],
+          "notes":[...], "multiplier":..., "window":..., "min":..., "max":...}
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    vol_map = vol_map if isinstance(vol_map, dict) else {}
+    mult = _as_float(cfg.get("macro_vol_multiplier", 2.5), 2.5)
+    win = int(_as_float(cfg.get("macro_vol_window", 20), 20))
+    lo = abs(_as_float(cfg.get("macro_dynamic_min", 0.015), 0.015)) * 100.0
+    hi = abs(_as_float(cfg.get("macro_dynamic_max", 0.05), 0.05)) * 100.0
+    fb = cfg.get("macro_fallback_fixed") if isinstance(cfg.get("macro_fallback_fixed"), dict) else V13_FALLBACK
+    thresholds, detail, fb_keys, notes = {}, {}, [], []
+    for k in V13_DYN_KEYS:
+        sd, n = _v13_std(vol_map.get(k))
+        fk = V13_FALLBACK_KEY[k]
+        fixed = abs(_as_float(fb.get(fk, V13_FALLBACK[fk]), V13_FALLBACK[fk])) * 100.0
+        if sd is None or n < win:
+            thr, src = fixed, "fallback"
+            fb_keys.append(k)
+            notes.append("%s：%s（%d/%d 日样本，阈值 %.2f%%）"
+                         % (V13_LABELS[k], V13_SAMPLE_NOTE, n, win, thr))
+        else:
+            raw = sd * mult
+            thr = max(lo, min(hi, raw))
+            src = "dynamic"
+            notes.append("%s：20日波动率 %.2f%% × %.1f = %.2f%% → 钳制后 %.2f%%"
+                         % (V13_LABELS[k], sd, mult, raw, thr))
+        thresholds[k] = thr
+        detail[k] = {"key": k, "label": V13_LABELS[k], "threshold": thr,
+                     "source": src, "samples": n, "window": win,
+                     "std": sd, "fixed": fixed, "fallback": src == "fallback",
+                     "clamped": bool(src == "dynamic" and (sd * mult < lo or sd * mult > hi))}
+    return {"thresholds": thresholds, "detail": detail, "fallback_keys": fb_keys,
+            "notes": notes, "multiplier": mult, "window": win, "min": lo, "max": hi,
+            "fallback": bool(fb_keys)}
+
+
+def v13_suspended(now=None, cfg=None):
+    """盘前 / 午休 11:30-13:00 / 收盘后 → 暂停盘中判定与推送，只保留展示。"""
+    now = now or now_cn()
+    ok, why = is_trading_day(now)
+    m = minutes_of(now)
+    if not ok:
+        return True, "非交易日（%s），暂停盘中判定与推送，仅展示" % why
+    if m < 9 * 60 + 30:
+        return True, "盘前（9:30 前），暂停盘中判定与推送，仅展示"
+    if 11 * 60 + 30 <= m < 13 * 60:
+        return True, "午休 11:30-13:00，暂停盘中判定与推送，仅展示"
+    if m >= 15 * 60:
+        return True, "收盘后，暂停盘中判定与推送，仅展示"
+    return False, "连续竞价时段（9:30-11:30 / 13:00-15:00）"
+
+
+def v13_macro(ov, cfg=None, *, dyn=None, fstat=None, score=None,
+              fresh=None, now=None, locked=False):
+    """宏观与外围风控 v13：动态共振 + 固定极值 + 新闻情绪，全天实时刷新不锁死。
+
+    红：任一实时品种触发固定极值 / 有效参与品种≥2 触发动态共振 / 新闻情绪 < -0.8 /
+        外围实时数据获取失败（盲区防守）。
+    黄：仅 1 个品种触发动态共振 / 情绪 -0.5~-0.8 / 新闻情绪获取失败（未知）。
+    绿：其余。盘中收窄实时降级、恶化实时升级，全天动态。
+    隔夜 SOX 仅 9:30-10:00 参与共振与判定；10:00 后不参与共振计数和盘中实时降级
+    （数值仍展示），改用实时纳指期指/英伟达夜盘/费半期指/日经/KOSPI。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    ov = ov if isinstance(ov, dict) else {}
+    fstat = fstat if isinstance(fstat, dict) else {}
+    fresh = fresh if isinstance(fresh, dict) else {}
+    dyn = dyn if isinstance(dyn, dict) else dynamic_thresholds({}, cfg)
+    now = now or now_cn()
+    night = ov.get("night") if isinstance(ov.get("night"), dict) else {}
+    live = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+    raw = {"sox_pct": night.get("sox_pct"), "nq_pct": live.get("nq_pct"),
+           "nvda_pct": live.get("nvda_pct"), "sox_fut_pct": live.get("sox_fut_pct"),
+           "nikkei_pct": live.get("nikkei_pct"), "kospi_pct": live.get("kospi_pct")}
+    m = minutes_of(now)
+    sox_end = _hhmm(cfg.get("sox_overnight_end", "10:00"))
+    sox_active = bool(9 * 60 + 30 <= m <= sox_end)
+    ext_us = abs(_as_float(cfg.get("extreme_us", 0.06), 0.06)) * 100.0
+    ext_asia = abs(_as_float(cfg.get("extreme_asia", 0.05), 0.05)) * 100.0
+    thr = dyn.get("thresholds") or {}
+    vals, details, red_hits, yellow_hits = {}, [], [], []
+    resonance, extreme = [], []
+
+    for k in V13_DYN_KEYS:
+        v = raw.get(k)
+        failed = str(fstat.get(k) or "") == "failed"
+        good = (not failed and isinstance(v, (int, float)) and not isinstance(v, bool) and v == v)
+        if good:
+            vals[k] = float(v)
+        participate = (k != "sox_pct" or sox_active) and good
+        t = _as_float(thr.get(k), 0)
+        ex = ext_us if k in V13_US_KEYS else ext_asia if k in V13_ASIA_KEYS else None
+        is_res = bool(participate and t > 0 and float(v) <= -t)
+        is_ext = bool(participate and ex is not None and float(v) <= -ex)
+        if is_res:
+            resonance.append(k)
+        if is_ext:
+            extreme.append(k)
+        note = ("10:00 后隔夜SOX仅作 UI 展示，不参与动态共振计数与盘中实时降级"
+                if k == "sox_pct" and not sox_active else
+                "获取失败/盲区防守" if failed else "参与动态共振计数" if participate else "")
+        details.append({"key": k, "label": V13_LABELS[k],
+                        "current": float(v) if good else None,
+                        "dyn_threshold": -t if t > 0 else None,
+                        "extreme_threshold": -ex if ex is not None else None,
+                        "participate": bool(participate), "resonance": is_res,
+                        "extreme": is_ext, "failed": failed, "note": note})
+
+    if extreme:
+        red_hits.append("固定极值触发红灯（单兵核弹）：" + "；".join(
+            "%s %s 跌幅 > %s" % (V13_LABELS[k], overseas_pct_text(vals[k]),
+                                overseas_pct_text(-(ext_us if k in V13_US_KEYS else ext_asia)))
+            for k in extreme))
+    if len(resonance) >= 2:
+        red_hits.append("动态共振触发红灯：%d 个有效参与品种跌破各自今日动态阈值（%s）"
+                        % (len(resonance), "、".join(
+                            "%s %s ≤ -%.2f%%" % (V13_LABELS[k], overseas_pct_text(vals[k]), thr[k])
+                            for k in resonance)))
+    s_red = _as_float(cfg.get("light_sentiment_red", SENT_LIGHT_RED), SENT_LIGHT_RED)
+    s_yel = _as_float(cfg.get("light_sentiment_yellow", SENT_LIGHT_YELLOW), SENT_LIGHT_YELLOW)
+    sc = score if isinstance(score, (int, float)) and score == score else None
+    news_unknown = (sc is None or fresh.get("news") is False)
+    if sc is not None and sc < s_red:
+        red_hits.append("国内新闻情绪 %+.2f < %+.2f（极度利空）" % (sc, s_red))
+    elif sc is not None and sc < s_yel:
+        yellow_hits.append("国内新闻情绪 %+.2f 落在 %+.2f ~ %+.2f" % (sc, s_red, s_yel))
+    if news_unknown and not (sc is not None and sc < s_red):
+        yellow_hits.append("新闻情绪数据获取失败 / 超过 30 分钟未刷新（按未知处理，黄灯，不单独一票否决）"
+                           if fresh.get("news") is False or sc is None else "")
+    yellow_hits = [x for x in yellow_hits if x]
+    if not red_hits and len(resonance) == 1:
+        k = resonance[0]
+        yellow_hits.insert(0, "仅 1 个品种触发动态共振阈值（%s %s ≤ -%.2f%%），未形成共振"
+                           % (V13_LABELS[k], overseas_pct_text(vals[k]), thr[k]))
+    # 外围实时数据获取失败 → 红灯（数据盲区防守），严禁用旧缓存冒充正常
+    blind = bool(fresh.get("overseas") is False or
+                 any(str(fstat.get(k) or "") == "failed" for k in
+                     ("nq_pct", "nvda_pct", "sox_fut_pct", "nikkei_pct", "kospi_pct")))
+    if blind:
+        red_hits.append("外围实时数据获取失败 → 红灯（数据盲区防守，严禁用旧缓存冒充正常）")
+    suspended, sus_why = v13_suspended(now, cfg)
+    if suspended:
+        # 暂停盘中判定与推送，仅保留展示；不产生新的红/黄裁决，也不锁死早盘状态
+        red_hits, yellow_hits = [], []
+    level = LIGHT_RED if red_hits else LIGHT_YELLOW if yellow_hits else LIGHT_GREEN
+    hits = red_hits + yellow_hits
+    reason = "；".join(hits) if hits else (
+        sus_why if suspended else "外围与新闻情绪均未触发极值 / 共振 / 降级，正常放行")
+    lines = ["判定：%s ｜ 隔夜SOX %s共振 ｜ 情绪 %s" %
+             ({"red": "🔴 红灯", "yellow": "🟡 黄灯", "green": "🟢 绿灯"}[level],
+              "参与" if sox_active else "10:00后不参与", ("%+.2f" % sc) if sc is not None else "未知"),
+             "动态共振口径：20 日波动率 × %.1f，钳制 %.1f%%~%.1f%%；固定极值 美股 %.1f%% / 亚洲 %.1f%%"
+             % (dyn.get("multiplier", 2.5), dyn.get("min", 1.5), dyn.get("max", 5.0), ext_us, ext_asia)]
+    for d in details:
+        lines.append("%s：当前 %s ｜ 动态共振 -%.2f%% ｜ 固定极值 %s ｜ %s%s"
+                     % (d["label"], overseas_pct_text(d["current"]),
+                        d["dyn_threshold"] * -1 if d["dyn_threshold"] else 0,
+                        (("%.1f%%" % -(d["extreme_threshold"] * -1)) if d["extreme_threshold"] else "不适用"),
+                        "参与共振" if d["participate"] else "不参与共振",
+                        (" ｜ " + d["note"]) if d["note"] else ""))
+    if dyn.get("fallback"):
+        lines.append("⚠️ " + V13_SAMPLE_NOTE + "：" + "、".join(V13_LABELS[k] for k in dyn["fallback_keys"]))
+    if suspended:
+        lines.append("⏸ " + sus_why)
+    return {"level": level, "red": level == LIGHT_RED, "yellow": level == LIGHT_YELLOW,
+            "green": level == LIGHT_GREEN, "red_hits": red_hits, "yellow_hits": yellow_hits,
+            "hits": hits, "reason": reason, "lines": lines, "details": details,
+            "thresholds": dict(thr), "dyn": dyn, "sox_active": sox_active,
+            "resonance": resonance, "extreme": extreme, "participate": [d["key"] for d in details if d["participate"]],
+            "blind": blind, "suspended": suspended, "suspend_reason": sus_why,
+            "score": sc, "news_unknown": news_unknown,
+            "trigger_labels": [V13_LABELS[k] for k in dict.fromkeys(extreme + resonance)]}
+
+
+def v13_volprice(cfg=None, *, price=None, vwap=None, vol_ratio=None,
+                 red_minutes=0.0, basis=None, now=None, phase="intraday", fresh=True):
+    """主力资金卡片 v13：量价估算三态（互斥、全覆盖、无死区）。
+
+    🔴 价格 < VWAP 且 量比 ≥ red_vol_ratio(1.5) 且连续 red_persist_minutes(10) → 放量下跌
+    🟡 价格 < VWAP 且 量比 < 1.5（含 0.8~1.5 与 <0.8）；核心行情缺失 → 黄灯盲区防守
+    🟢 价格 > VWAP 且量比 < 0.8，或价格 > VWAP 且量比 ≥ 0.8（仍受防追高等约束）
+    价格 == VWAP 归黄灯防守（无死区、不产生「必须站稳VWAP才能买」的死锁）。
+    中途任一红灯条件不满足 → 连续计时清零并实时降级（由调用方按 timer_should_clear 落库）。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    red_r = _as_float(cfg.get("red_vol_ratio", 1.5), 1.5)
+    green_r = _as_float(cfg.get("green_vol_ratio", 0.8), 0.8)
+    persist = _as_float(cfg.get("red_persist_minutes", 10), 10)
+    suspended = phase != "intraday"
+    p = _as_float(price, 0) if price is not None else 0.0
+    w = _as_float(vwap, 0) if vwap is not None else 0.0
+    vr = _as_float(vol_ratio, 0) if vol_ratio is not None else None
+    missing = bool(p <= 0 or w <= 0 or vr is None or vr <= 0 or fresh is False or
+                   not _math.isfinite(p) or not _math.isfinite(w))
+    basis = basis or V13_BASIS_CUM
+    below, above = bool(not missing and p < w), bool(not missing and p > w)
+    red_cond = bool(below and vr is not None and vr >= red_r)
+    rm = max(0.0, _as_float(red_minutes, 0))
+    level, hits, timer_start, timer_clear = LIGHT_GREEN, [], False, True
+    if suspended:
+        level = LIGHT_GREEN
+        hits = ["非交易时段 / 午休：暂停盘中判定与推送，仅展示"]
+    elif missing:
+        level = LIGHT_YELLOW
+        hits = ["核心行情缺失（现价 / VWAP / 量比 / 行情新鲜度）→ 黄灯盲区防守，暂停所有空仓建仓；严禁用旧缓存冒充正常"]
+    elif red_cond:
+        if rm >= persist:
+            level = LIGHT_RED
+            hits = ["价格 %.4f < VWAP %.4f 且 量比 %.2f ≥ %.1f，已连续 %.0f 分钟 → 放量下跌红灯"
+                    % (p, w, vr, red_r, rm)]
+            timer_clear = False
+        else:
+            level = LIGHT_YELLOW
+            hits = ["价格 %.4f < VWAP %.4f 且 量比 %.2f ≥ %.1f（红灯计时中 %.0f/%.0f 分钟，未满足连续要求 → 暂按黄灯）"
+                    % (p, w, vr, red_r, rm, persist)]
+            timer_start, timer_clear = True, False
+    elif below:
+        level = LIGHT_YELLOW
+        hits = ["价格 %.4f < VWAP %.4f 且 量比 %.2f < %.1f（涵盖 0.8~1.5 及 <0.8）→ 弱势阴跌黄灯"
+                % (p, w, vr, red_r)]
+    elif above:
+        level = LIGHT_GREEN
+        hits = ["价格 %.4f > VWAP %.4f 且 量比 %.2f %s → 绿灯（仍受涨幅>3%%防追高等其他风控约束）"
+                % (p, w, vr, ("< %.1f 缩量回踩/企稳" % green_r) if vr < green_r
+                   else "≥ %.1f 温和/放量走强" % green_r)]
+    else:
+        level = LIGHT_YELLOW
+        hits = ["价格 %.4f == VWAP %.4f（临界态，按防守归黄灯）" % (p, w)]
+    ctrl = {
+        "allow_entry": bool(level == LIGHT_GREEN and not suspended),
+        "allow_t_buy": bool(level != LIGHT_RED and not suspended),
+        "t_buy_requires": ([] if level == LIGHT_GREEN else
+                           ["有可做T底仓", "同时段极度缩量", "结构止跌"]),
+        "t_buy_tag": VP_WEAK_TAG if level == LIGHT_YELLOW else "",
+        "allow_t_sell": True, "allow_stop": True,
+        "block_entry": bool(level != LIGHT_GREEN or suspended),
+        "block_t_buy": bool(level == LIGHT_RED),
+    }
+    lines = ["现价 %.4f / VWAP %.4f（%s）｜ 当前量比 %.2f ｜ 口径：%s"
+             % (p, w, "站上" if above else "跌破" if below else "临界", vr or 0, basis),
+             "🔴 红灯线 量比 ≥ %.1f 且连续 %.0f 分钟 ｜ 🟢 参考线 量比 < %.1f ｜ 红灯已连续 %.0f 分钟"
+             % (red_r, persist, green_r, rm if red_cond else 0.0),
+             V13_VP_NOTE]
+    return {"level": level, "red": level == LIGHT_RED, "yellow": level == LIGHT_YELLOW,
+            "green": level == LIGHT_GREEN, "hits": hits, "reason": "；".join(hits),
+            "lines": lines, "price": p, "vwap": w, "vol_ratio": vr,
+            "red_minutes": rm if red_cond else 0.0, "red_cond": red_cond,
+            "timer_should_start": bool(timer_start and not suspended),
+            "timer_should_clear": timer_clear, "persist": persist, "basis": basis,
+            "control": ctrl, "suspended": suspended, "missing": missing,
+            "note": V13_VP_NOTE}
+
+
+def v13_track_windows(cfg=None, now=None):
+    """唯一轨道时间：空仓建仓早段 13:30-14:15 / 尾盘 14:15-14:50、做T首动作、做T闭环。
+
+    两段窗口严格互斥且全覆盖 [13:30, 14:50]：14:15 归入尾盘段，早段用 < 14:15。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    now = now or now_cn()
+    m = minutes_of(now)
+    susp, why = v13_suspended(now, cfg)
+    eo, ec = _hhmm(cfg.get("track1_early_open", "13:30")), _hhmm(cfg.get("track1_early_close", "14:15"))
+    lo, lc = _hhmm(cfg.get("track1_late_open", "14:15")), _hhmm(cfg.get("track1_late_close", "14:50"))
+    def win(a, b, da, db):
+        return (not susp) and _hhmm(cfg.get(a, da)) <= m <= _hhmm(cfg.get(b, db))
+    early = (not susp) and eo <= m < ec
+    late = (not susp) and lo <= m <= lc
+    return {"track1_entry": early or late, "track1_early": early, "track1_late": late,
+            "track1_t_first": win("t_entry_open", "t_entry_close", "10:00", "11:30"),
+            "track1_t_close": win("t_close_open", "t_close_close", "13:00", "14:50"),
+            "suspended": susp, "suspend_reason": why,
+            "label": "%s ｜ 空仓建仓 %s-%s（早段 %s-%s / 尾盘 %s-%s）｜ 做T首动作 %s-%s ｜ 闭环 %s-%s"
+                     % (why, cfg.get("track1_entry_open", "13:30"), cfg.get("track1_entry_close", "14:50"),
+                        cfg.get("track1_early_open", "13:30"), cfg.get("track1_early_close", "14:15"),
+                        cfg.get("track1_late_open", "14:15"), cfg.get("track1_late_close", "14:50"),
+                        cfg.get("t_entry_open", "10:00"), cfg.get("t_entry_close", "11:30"),
+                        cfg.get("t_close_open", "13:00"), cfg.get("t_close_close", "14:50"))}
+
+
+def _v13_checks(items):
+    return [{"name": n, "ok": bool(o), "text": t} for n, o, t in items]
+
+
+def v13_track1(cfg, ctx):
+    """唯一交易轨道：缩量回踩低吸（早段/尾盘位置过滤 / 条件 / 仓位 / 止损 / 止盈）。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    ctx = ctx if isinstance(ctx, dict) else {}
+    w = ctx.get("windows") or v13_track_windows(cfg, ctx.get("now"))
+    price = _as_float(ctx.get("price"), 0)
+    cash = _as_float(ctx.get("cash"), 0)
+    tick = _as_float(cfg.get("tick_size", 0.001), 0.001)
+    ticks = int(_as_float(cfg.get("structure_stop_ticks", 2), 2))
+    min_amt = _as_float(cfg.get("track1_min_amount", 3000.0), 3000.0)
+    block = _as_float(cfg.get("premium_block", 0.015), 0.015)
+    macro, vp = ctx.get("macro_level"), ctx.get("vp_level")
+    early, late = bool(w["track1_early"]), bool(w["track1_late"])
+    min_b = _as_float(cfg.get("track1_min_bounce", 0.005), 0.005) * 100
+    max_b = (_as_float(cfg.get("track1_early_max_bounce", 0.015), 0.015) if early
+             else _as_float(cfg.get("track1_late_max_bounce", 0.02), 0.02)) * 100
+    bounce = _as_float(ctx.get("bounce_pct"), 0)
+    gain = _as_float(ctx.get("pct"), 0)
+    premium = ctx.get("premium")
+    # 宏观：绿灯放行；黄灯须「极度缩量 + 结构确认 + 量价绿灯」；红灯静默
+    macro_ok = (macro == LIGHT_GREEN or
+                (macro == LIGHT_YELLOW and bool(ctx.get("shrink_ok")) and
+                 bool(ctx.get("pullback_ok")) and vp == LIGHT_GREEN))
+    checks = _v13_checks([
+        ("时间：空仓建仓仅 13:30-14:15 早段 / 14:15-14:50 尾盘",
+         w["track1_entry"], w["label"]),
+        ("宏观与外围：🟢绿灯放行 / 🟡黄灯需极度缩量+结构确认", macro_ok,
+         "当前 %s；🔴红灯静默所有空仓建仓" % (macro or "未知")),
+        ("量价估算 🟢绿灯", vp == LIGHT_GREEN, "🟡黄灯 / 🔴红灯 / 核心行情缺失 → 暂停空仓建仓"),
+        ("同时段缩量至基准 40% 以下", ctx.get("shrink_ok"), "口径：" + (ctx.get("basis") or V13_BASIS_CUM)),
+        ("站稳 VWAP（现价 > VWAP）", ctx.get("above_vwap"),
+         "现价 %.4f / VWAP %.4f" % (price, _as_float(ctx.get("vwap")))),
+        ("脱离今日低点 > 0.5%（防动态追跌）", ctx.get("bounce_ok"),
+         "当前 +%.2f%%" % bounce),
+        ("位置过滤：离今日低点涨幅 %s%.1f%% ~ %.1f%%（%s）"
+         % (">" if late else "≥", min_b, max_b, "尾盘窗口" if late else "早段窗口"),
+         (min_b < bounce <= max_b) if late else (min_b <= bounce <= max_b),
+         "当前 +%.2f%%；超过上限视为追高，当天宁可放弃，不得追高" % bounce),
+        ("早段：当日涨幅 < 3%", (not early) or gain < 3.0,
+         "当前 %+.2f%%" % gain),
+        ("未触发防追高 / 逼空屏蔽", not ctx.get("squeeze_blocked"),
+         "当日涨幅>3%且全程VWAP上方 → 空仓建仓静默"),
+        ("折溢价率 ≤ %.1f%%" % (block * 100),
+         premium is not None and _as_float(premium, 9) <= block,
+         "折溢价率 %s；数据缺失同样静默，日志提示" %
+         ("缺失" if premium is None else "%.3f%%" % (_as_float(premium) * 100))),
+    ])
+    ok = all(c["ok"] for c in checks)
+    # 仓位：极强衰竭 100% / 震荡 50% / 上涨 30%；以损定量 200 元 / 可用资金 / 3000 静默
+    ratio = {"exhaustion": 1.0, "shock": 0.5, "uptrend": 0.3}.get(str(ctx.get("regime") or "shock"), 0.5)
+    stop_line = ctx.get("track1_stop_line")
+    if stop_line is None:
+        today_low, prev_low = _as_float(ctx.get("day_low")), _as_float(ctx.get("prev_low"))
+        base = max(today_low, prev_low) if (today_low > 0 and prev_low > 0) else (today_low or prev_low)
+        if ctx.get("prev_low_broken"):
+            base = today_low
+        stop_line = (base - ticks * tick) if base > 0 else 0.0
+    space = ((price - stop_line) / price) if (price > 0 and stop_line > 0) else 0.0
+    theoretical = (_as_float(cfg.get("max_loss_per_trade", 200.0), 200.0) / space) if space > 0 else 0.0
+    amount = min(theoretical, cash * ratio, cash) if cash > 0 else 0.0
+    factor = _as_float(ctx.get("location_factor"), 1.0)
+    if ctx.get("location_high") or factor < 1.0:
+        amount *= factor
+    if ctx.get("location_low"):
+        amount = min(amount, cash * _as_float(cfg.get("location_low_bet_ratio", 0.3), 0.3))
+    silent = bool(amount < min_amt)
+    checks.append({"name": "最终金额 ≥ %d 元（历史分位高位减半 / 低位限仓 30%% 后仍须达标）" % int(min_amt),
+                   "ok": not silent, "text": "min(理论%.0f, 策略限额%.0f, 可用资金%.0f) × 分位系数 ×%.2f = %.0f"
+                   % (theoretical, cash * ratio, cash, factor, amount)})
+    ok = ok and not silent
+    tp = _as_float(cfg.get("uptrend_take_profit_pct", 5.0), 5.0) if ctx.get("regime") == "uptrend" \
+        else _as_float(cfg.get("take_profit_pct", 3.0), 3.0)
+    plan = {"track": "track1", "tag": TRACK1_TAG, "amount": amount,
+            "price": price, "vwap": _as_float(ctx.get("vwap")),
+            "frozen_stop_line": stop_line, "stop_space_pct": space * 100,
+            "take_profit_pct": tp, "take_profit_line": price * (1 + tp / 100) if price > 0 else 0.0,
+            "abs_stop_pct": _as_float(cfg.get("track1_abs_stop_loss", -0.03), -0.03) * 100,
+            "premium": premium, "basis": ctx.get("basis") or V13_BASIS_CUM,
+            "window": "track1_early" if early else "track1_late" if late else "",
+            "bounce_pct": bounce, "silent": not ok}
+    reason = ("缩量回踩可执行（%s）：建议 %.0f 元" % ("早段窗口" if early else "尾盘窗口", amount) if ok else
+              "缩量回踩静默：" + "、".join(c["name"] for c in checks if not c["ok"]))
+    return {"allowed": bool(ok), "silent": not ok, "reason": reason, "checks": checks,
+            "plan": plan, "tag": TRACK1_TAG, "window": plan["window"]}
+
+
+def v13_shared(cfg, ctx):
+    """共享风控：任一红灯 / 宏观黄灯 / 量价黄灯 / 折溢价 / 跳空 / 分位 / 场景。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    ctx = ctx if isinstance(ctx, dict) else {}
+    macro, vp = ctx.get("macro_level"), ctx.get("vp_level")
+    any_red = macro == LIGHT_RED or vp == LIGHT_RED or bool(ctx.get("structure_red"))
+    premium = ctx.get("premium")
+    block = _as_float(cfg.get("premium_block", 0.015), 0.015)
+    notes = []
+    if any_red:
+        notes.append("任一红灯：静默空仓建仓与正T低吸；允许反T高抛和止损提醒")
+    if macro == LIGHT_YELLOW:
+        notes.append("宏观黄灯：空仓建仓需极度缩量+量价绿灯；做T正常但推送加【环境承压】")
+    if vp == LIGHT_YELLOW:
+        notes.append("量价黄灯：暂停空仓建仓；正T低吸仅限有底仓且满足极度缩量+结构止跌；推送加" + VP_WEAK_TAG)
+    if premium is not None and _as_float(premium, 0) > block:
+        notes.append("折溢价率 > %.1f%%：空仓建仓静默（防买在溢价回归上）" % (block * 100))
+    if premium is None:
+        notes.append("折溢价率数据缺失：空仓建仓静默，日志提示")
+    if ctx.get("gap_up_block"):
+        notes.append("跳空 > 2%：早盘禁买，空仓建仓推迟到 13:30 后并满足位置过滤")
+    if ctx.get("gap_down_block"):
+        notes.append("跳空低开 < -2%：早盘禁买，除非极值反转豁免（单日振幅>5% 且自最低点拉升>3%，且时间≥14:15）")
+    notes.append("单笔最大亏损 200 元；结构防线取今低/昨低较高者（昨低破强制今低）再减 2 tick，"
+                 "买入确认瞬间冻结存 Supabase，不得随行情下移；跌破且 10 分钟不收回触发止损；"
+                 "开盘跳空直接跌破立即报警；绝对底线 -3%")
+    notes.append("场景自适应（MA20）与历史 250 日分位继续生效；数据抽风时锁定早盘场景，禁止横跳")
+    return {"any_red": any_red, "block_entry": bool(any_red or vp == LIGHT_YELLOW or macro == LIGHT_RED),
+            "block_t_buy": bool(any_red), "allow_t_sell": True, "allow_stop": True,
+            "macro_stress": macro == LIGHT_YELLOW, "vp_weak": vp == LIGHT_YELLOW,
+            "env_tag": ENV_STRESS_TAG if macro == LIGHT_YELLOW else "",
+            "vp_tag": VP_WEAK_TAG if vp == LIGHT_YELLOW else "",
+            "notes": notes}
+
+
+def v13_lock_state(plan_state, today=None):
+    """当日已确认计划状态：确认已买入后当天不再生成新的空仓建仓计划；清仓/止损解绑恢复空仓。"""
+    today = today or today_key()
+    st = plan_state if isinstance(plan_state, dict) else {}
+    if st.get("date") != today:
+        return {"date": today, "locked_track": "", "confirmed": False, "locked": False,
+                "reason": "当日无已确认买入计划，可触发待确认交易计划"}
+    lt = str(st.get("locked_track") or "")
+    return {"date": today, "locked_track": lt, "confirmed": bool(st.get("confirmed")),
+            "locked": bool(lt), "reason": ("当日已确认买入（%s），不再重复生成空仓建仓计划；清仓或止损后自动解绑" % lt)
+            if lt else "信号仅生成待确认交易计划，未锁定；等待人工在券商APP确认"}
+
+
+def v13_tracks(cfg, ctx):
+    """唯一轨道总入口：时间差异化 + 共享风控 + 已确认计划状态。系统仅此一条轨道。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    ctx = dict(ctx or {})
+    w = v13_track_windows(cfg, ctx.get("now"))
+    ctx["windows"] = w
+    lock = v13_lock_state(ctx.get("plan_state"), today_key(ctx.get("now")))
+    t1 = v13_track1(cfg, ctx)
+    if lock["locked"] and t1["allowed"]:
+        t1["allowed"], t1["silent"] = False, True
+        t1["reason"] = "当日已确认买入，空仓建仓静默（避免重复建仓）"
+    sh = v13_shared(cfg, ctx)
+    if sh["block_entry"] and not lock["locked"] and t1["allowed"]:
+        t1["allowed"], t1["silent"] = False, True
+        t1["reason"] = "共享风控拦截：" + "；".join(sh["notes"][:2])
+    return {"track1": t1, "shared": sh, "windows": w, "lock": lock,
+            "notes": [t1["reason"]] + sh["notes"]}
+
+
+def v13_validate_fill(plan, fill_price, cfg=None):
+    """确认已买入时按实际成交价重新校验止损空间 / 金额；不达标可记录为人工强制单。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    plan = plan if isinstance(plan, dict) else {}
+    p = _as_float(fill_price, 0)
+    line = _as_float(plan.get("frozen_stop_line"), 0)
+    space = ((p - line) / p) if p > 0 and line > 0 else 0.0
+    min_amt = _as_float(cfg.get("track1_min_amount", 3000.0), 3000.0)
+    amt = _as_float(plan.get("amount"), 0)
+    reasons = []
+    if not (0.0 < space <= 0.05):
+        reasons.append("实际成交价导致风控不达标：止损空间 %.3f%% 不在 0~5%%" % (space * 100))
+    if amt < min_amt:
+        reasons.append("实际成交价导致风控不达标：建议金额 %.0f < %d 元" % (amt, int(min_amt)))
+    return {"ok": not reasons, "space_pct": space * 100, "amount": amt,
+            "reasons": reasons, "message": "；".join(reasons) if reasons else "实际成交价风控校验通过",
+            "forced": bool(reasons)}
+
+
+def v13_sell_rules(track=None, cfg=None):
+    """卖出提醒严格按绑定规则执行；未绑定老底仓按唯一轨道兜底并提示。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    t = str(track or "")
+    note = "未绑定信号，按轨道一执行" if t not in ("track1",) else ""
+    return {"track": "track1", "label": "轨道一" if not note else "未绑定/人工强制",
+            "abs_stop_pct": _as_float(cfg.get("track1_abs_stop_loss", -0.03), -0.03) * 100,
+            "take_profit_pct": _as_float(cfg.get("take_profit_pct", 3.0), 3.0),
+            "notes": (["未绑定信号，按轨道一执行"] if note else []) +
+                     ["结构止损（冻结线，跌破 10 分钟不收回）", "-3% 绝对底线强制清仓",
+                      "+3%（震荡）/ +5%（上涨）止盈", "破 VWAP 移动止盈"]}

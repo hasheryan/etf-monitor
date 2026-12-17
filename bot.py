@@ -135,7 +135,7 @@ DEFAULTS = {
     "overseas_news_focus_keywords": "半导体设备,晶圆厂,晶圆,国产替代,出口管制,光刻,刻蚀,存储,集成电路,封装,制程,代工,产能,设备,材料,补贴,制裁,关税,费半,SOX,芯片",
     "overseas_news_block_micro": 1,          # 过滤单一个股/微观异动新闻
     "overseas_news_block_clickbait": 1,      # 过滤纯标题党
-    # ── v12.4/12.5 极值 + 共振双轨 / 尾盘解锁 / 全天动态刷新 ──
+    # ── v12.4/12.5 极值 + 共振双机制 / 尾盘解锁 / 全天动态刷新 ──
     "consensus_extreme_us_pct": -6.0,        # 极值红灯：费半期指/英伟达/隔夜SOX
     "consensus_extreme_asia_pct": -5.0,      # 极值红灯：日经225/韩国KOSPI
     "consensus_high_sox_pct": -3.0,          # 共振高危线（≥2 项同时跌破 → 红灯）
@@ -174,6 +174,42 @@ DEFAULTS = {
     "macro_push": False,                 # 宏观/新闻/情绪扫描推送
     "status_push": False,                # 盘中状态同步 / 风控状态变化（亮红灯黄灯）
     "push_whitelist_enabled": 1,         # 发送入口硬白名单（不可关闭）
+    # ── v14.0 完整升级：动态共振 / 量价估算 / 唯一轨道 / 绑定 / 新鲜度 ──
+    # 一、宏观与外围动态共振阈值
+    "macro_vol_multiplier": 2.5,         # 动态共振阈值 = 20 日日波动率(标准差) × 此倍数
+    "macro_vol_window": 20,              # 完整交易日日收益率样本数
+    "macro_dynamic_min": 0.015,          # 阈值下限钳制 1.5%（百分点 1.5）
+    "macro_dynamic_max": 0.05,           # 阈值上限钳制 5.0%
+    "extreme_us": 0.06,                  # 固定极值：费半期指/英伟达夜盘 跌幅 > 6.0%
+    "extreme_asia": 0.05,                # 固定极值：日经225/KOSPI 跌幅 > 5.0%
+    "macro_fallback_fixed": {"sox": 0.03, "nq": 0.02, "nvda": 0.035,
+                             "nikkei": 0.025, "kospi": 0.025},
+    "sox_overnight_end": "10:00",        # 隔夜SOX 仅 9:30-10:00 参与判定
+    # 二、量价估算（放弃不稳定的 ETF 主力资金流接口）
+    "red_vol_ratio": 1.5,                # 价格<VWAP 且 量比≥1.5 → 红灯（连续 N 分钟）
+    "green_vol_ratio": 0.8,              # 缩量回踩参考线（绿灯/防追高辅助）
+    "red_persist_minutes": 10,           # 红灯连续确认分钟数
+    "vp_same_period_days": 5,            # 同时段比较基准天数
+    "vp_rolling_minutes": 20,            # 滚动窗口分钟数
+    "vp_shrink_ratio": 0.4,              # 轨道一：同时段缩量至基准 40% 以下
+    # 三、时间 / 唯一轨道（缩量回踩低吸）
+    "track1_entry_open": "13:30", "track1_entry_close": "14:50",
+    "track1_early_open": "13:30", "track1_early_close": "14:15",
+    "track1_late_open": "14:15", "track1_late_close": "14:50",
+    "t_entry_open": "10:00", "t_entry_close": "11:30",
+    "t_close_open": "13:00", "t_close_close": "14:50",
+    # 位置过滤（离今日低点涨幅）
+    "track1_min_bounce": 0.005, "track1_early_max_bounce": 0.015,
+    "track1_late_max_bounce": 0.02,
+    # 仓位 / 折溢价 / 推送
+    "track1_min_amount": 3000.0, "track1_abs_stop_loss": -0.03,
+    "premium_block": 0.015,
+    "serverchan_daily_limit": 5,
+    # 五、数据新鲜度
+    "freshness_quote_seconds": 60, "freshness_overseas_seconds": 300,
+    "freshness_news_seconds": 1800,
+    # 唯一轨道总开关
+    "track_mode_enabled": 1,
 }
 NUMERIC_KEYS = tuple(k for k in DEFAULTS if isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool))
 
@@ -3267,9 +3303,11 @@ def render_compact(cfg, sig_type, snap, position, metrics, phase=None):
     metrics = metrics if isinstance(metrics, dict) else {}
     snap = snap if isinstance(snap, dict) else {}
     label = COMPACT_LABELS.get(sig_type, rules.SIGNAL_LABELS.get(sig_type, sig_type))
+    tag = str(metrics.get("track_tag") or "")
+    title = (tag + "【%s】" % label) if tag else "【%s】" % label
     price = safe_float(snap.get("price"))
     w = safe_float(metrics.get("vwap")) or safe_float(snap.get("vwap")) or price
-    L = ["### 【%s】" % label, "现价 %.4f ｜ VWAP %.4f" % (price, w)]
+    L = ["### " + title, "现价 %.4f ｜ VWAP %.4f" % (price, w)]
     if sig_type in PUSH_STOP_TYPES or sig_type == "take_profit":
         L.append("操作指令：建议清仓")
     elif sig_type == "buy_point":
@@ -3296,9 +3334,12 @@ def render_compact(cfg, sig_type, snap, position, metrics, phase=None):
     for x in (metrics.get("push_aux") or []):
         if str(x) and str(x) not in aux:
             aux.append(str(x))
+    for x in (str(metrics.get("vp_tag") or ""), str(metrics.get("env_tag") or "")):
+        if x and x not in aux:
+            aux.append(x)
     if aux:
         L.append("核心辅助：" + " / ".join(aux[:3]))
-    return "【%s】" % label, "\n".join(L)
+    return title, "\n".join(L)
 
 
 class SignalGuard:
@@ -3378,24 +3419,29 @@ PUSH_SIGNAL_TYPES = frozenset({
     "stop_loss", "structure_stop", "time_stop", "absolute_stop",
 })
 PUSH_STOP_TYPES = frozenset({"stop_loss", "structure_stop", "time_stop", "absolute_stop"})
-# v12.9：按用户最新口径，【高危风控静默】/风控状态变化已从白名单移除，
-#   仅保留「系统接口连续失败告警」（极端断连时发 1 条）。
+# v12.9 / v13：按用户最新口径，风控「状态变化」一律不推微信；
+#   仅保留「系统接口连续失败告警」+「首次高危风控静默」（各每日最多 1 次）。
 PUSH_ALLOWED = frozenset(
-    {"signal:" + t for t in PUSH_SIGNAL_TYPES} | {"system:blind"})
-PUSH_DAILY_ONCE = frozenset({"system:blind"})
-PUSH_CATEGORY_LABEL = {"system:blind": "系统断连/数据盲区"}
+    {"signal:" + t for t in PUSH_SIGNAL_TYPES} |
+    {"system:blind", "risk:high_silence"})
+PUSH_DAILY_ONCE = frozenset({"system:blind", "risk:high_silence"})
+PUSH_CATEGORY_LABEL = {"system:blind": "系统断连/数据盲区",
+                       "risk:high_silence": "首次高危风控静默"}
 
 # 发送入口硬白名单（title 关键词）：闸门之外再加一道，防止任何模块绕过 push_guarded()
 PUSH_TITLE_KEYWORDS = frozenset({
     "尾盘建仓", "波段建仓", "正T低吸", "反T高抛", "做T平仓", "波段止盈",
     "波段止损", "结构止损", "结构破位止损", "时间止损",
     "绝对底线止损", "绝对止损", "系统断连/数据盲区",
+    # v14 唯一轨道标签
+    "轨道一", "缩量回踩", "早段窗口", "尾盘窗口",
+    "高危风控静默", "量价弱势",
 })
-# 明确禁止的关键词：命中即拒绝（日报 / 播报 / 扫描 / 风控状态 / 降级等）
+# 明确禁止的关键词：命中即拒绝（日报 / 播报 / 扫描 / 风控状态变化 / 降级等）
 PUSH_TITLE_DENY = frozenset({
     "盘前宏观", "日报", "早盘播报", "新闻扫描", "情绪扫描", "盘中状态",
-    "风控静默", "静默通知", "状态同步", "红灯", "黄灯", "数据源降级",
-    "宏观情绪", "场景切换", "降级告警",
+    "静默通知", "状态同步", "风控状态变化", "状态变化", "红灯", "黄灯",
+    "数据源降级", "宏观情绪", "场景切换", "降级告警",
 })
 
 
@@ -3414,10 +3460,11 @@ def push_whitelist_allows(title, category=None):
 
 
 PUSH_NOTE = (
-    "📵 微信推送硬性白名单（v12.9）：Server酱每日仅 5 条免费额度，"
-    "仅【波段建仓 / 正T低吸 / 反T高抛 / 做T平仓 / 波段止盈 / 结构止损 / 绝对止损】"
-    "与【系统接口连续失败告警（极端断连发 1 条）】允许推送；"
-    "盘前宏观日报、早盘播报、新闻/情绪扫描、盘中状态同步、风控静默通知（亮红灯黄灯）、"
+    "📵 微信推送硬性白名单（v14）：Server酱每日仅 5 条免费额度，"
+    "仅【买卖信号：空仓建仓/做T/止盈/止损】、【首次高危风控静默（每日 1 次）】"
+    "与【系统接口连续失败告警（连续 3 次，每日 1 次）】允许推送；"
+    "同一信号 30 分钟冷却，每日 ≤5 条，达上限仅本地记录不调用 API；"
+    "盘前宏观日报、早盘播报、新闻/情绪扫描、盘中状态同步、风控状态变化、"
     "场景状态切换、数据源降级一律仅写网页 UI 或日志，严禁调用微信推送。"
 )
 
@@ -3661,6 +3708,36 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         aux = dict(aux, overseas=ov)
         macro = build_macro_risk(cfg, snap, sent, now, overseas=ov)
         mctx = dict(mctx, macro_risk=macro)
+        # ── v14 完整升级：动态共振 / 量价估算 / 新鲜度 / 折溢价 / 唯一轨道 / 当日确认状态 ──
+        # 与 app.py 共用 build_v13_context()，UI 与后台裁决同源。
+        # track_mode_enabled=0 时回到 v12.9 旧链路（仅供旧回归测试脚手架使用）。
+        if int(safe_float(cfg.get("track_mode_enabled", 1), 1)) == 1:
+            _pos0 = store.get("position", {}) or {}
+            _pos0 = _pos0 if isinstance(_pos0, dict) else {}
+            _loc0 = rules.location_gate(mctx, cfg)
+            _v13 = build_v13_context(
+                cfg, snap=snap, minutes=minutes, bars=bars, ov=ov, sent=sent,
+                store=store, now=now, score=macro.get("score"),
+                extra={"regime": reg, "location": _loc0, "position": _pos0,
+                       "gap_up_block": gap.get("mode") == "gap_up",
+                       "gap_down_block": gap.get("mode") == "gap_down"})
+            mctx = dict(mctx, **_v13)
+            res["v13"] = {
+                "macro_level": _v13["macro13"]["level"], "vp_level": _v13["vp13"]["level"],
+                "vol_ratio": _v13["vp13"]["vol_ratio"], "basis": _v13["vp13"]["basis"],
+                "basis_key": _v13["vp13"]["basis_key"],
+                "dyn_thresholds": _v13["dyn"]["thresholds"],
+                "dyn_fallback": _v13["dyn"]["fallback_keys"],
+                "sox_active": _v13["macro13"]["sox_active"],
+                "track1": (_v13["v13_tracks"].get("track1") or {}).get("allowed"),
+                "window": (_v13["v13_tracks"].get("track1") or {}).get("window"),
+                "lock": _v13["v13_tracks"].get("lock"),
+                "freshness": _v13["freshness"],
+                "premium": _v13["premium"].get("premium"),
+                "notes": _v13["v13_notes"],
+            }
+        else:
+            _v13 = {}
         if ohigh["fired"]:
             # v12.7：不再单独推「外围极端暴跌」通知，统一收敛为总控裁决后的
             # 【高危风控静默】一条（当天仅 1 次，红灯持续不重复）。
@@ -3755,11 +3832,12 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         for _c in (_tr0.get("cards") or []):
             if isinstance(_c, dict) and _c.get("key") == "fund" and _c.get("red"):
                 _fund_hits += [str(h) for h in (_c.get("hits") or [])]
-        _ov_extreme = any(("极值触发" in str(h) or "共振下跌" in str(h))
-                          for h in (_cons0.get("red_hits") or []))
-        _fund_outflow = any(("净流出" in h or "坚决出逃" in h) for h in _fund_hits)
+        _ov_extreme = (bool(_cons0.get("red_hits")) or
+                       bool((_tr0.get("v13_macro") or {}).get("red_hits")))
+        _fund_outflow = (bool((_tr0.get("v13_volprice") or {}).get("red")) or
+                         any(("净流出" in h or "坚决出逃" in h) for h in _fund_hits))
         _blocked = bool((_tr0.get("control") or {}).get("block_buy_point"))
-        # ①【高危风控静默】v12.9：已从微信白名单移除，风控状态变化一律仅写网页 UI / 日志
+        # ①【首次高危风控静默】v13：风控「状态变化」仍不推微信，仅当日首次高危静默发 1 条
         if _blocked and (_ov_extreme or _fund_outflow):
             t_h, d_h = render_high_silence(cfg, _tr0, snap, now)
             try:
@@ -3767,7 +3845,9 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                                              "title": t_h, "desp": d_h, "ui_only": True})
             except Exception:
                 pass
-            res["messages"].append("【高危风控静默】仅 UI 展示/日志（已取消微信推送，不占额度）")
+            _okh, _whyh = push_guarded(cfg, store, "risk:high_silence", t_h, d_h, now=now)
+            res["messages"].append("【首次高危风控静默】" +
+                                   ("已推送（每日最多 1 次）" if _okh else "仅 UI/日志：" + _whyh))
         # ②【系统断连/数据盲区】：外围/资金流接口连续失败 3 次才发 1 次
         maybe_push_blind(cfg, store, bool(_tr0.get("data_blind")), now=now, res=res,
                          detail=str(_tr0.get("overseas_failed") or "")[:100])
@@ -3805,6 +3885,10 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
             met = (ev["buy_metrics"] or s.get("metrics") or {}) if t == "buy_point" else (s.get("metrics") or {})
             met = dict(met)
             met["push_aux"] = [_push_aux_global]
+            # ── v14 唯一轨道 / 环境承压 / 量价弱势标签（微信标题与正文同源） ──
+            for _tk in ("track_tag", "vp_tag", "env_tag"):
+                if s.get(_tk):
+                    met[_tk] = s[_tk]
             # ── v8：跳空战术 / 极值反转豁免的推送文案标记 ──
             _gn = str(s.get("gap_note") or gap.get("message") or "")
             if _gn:
@@ -3877,8 +3961,28 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                         % (str(_fr.get("frozen_basis_label") or "支撑基准"),
                            safe_float(_fr.get("frozen_support")),
                            safe_float(_fr.get("frozen_abs_stop"))))
+                    # ── v14：只生成「待确认交易计划」，等待人工确认 ──
+                    _track = str(s.get("track") or "")
+                    _tres = (_v13.get("v13_tracks") or {}).get(_track) or {}
+                    if _tres:
+                        _plan, _pmsg = create_trade_plan(
+                            cfg, store, _tres, now=now, snap=snap,
+                            vwap=minutes.get("vwap"))
+                        if _plan:
+                            mark_plan_pushed(cfg, store, _plan["plan_id"], now=now)
+                            res["notes"].append("v13 交易计划：" + _pmsg +
+                                                " ｜ " + str(_plan.get("tag") or "") +
+                                                " ｜ 建议 %.0f 元" % safe_float(_plan.get("amount")))
+                            res.setdefault("v13_plans", []).append(_plan["plan_id"])
+                        else:
+                            res["messages"].append("v13 交易计划：" + _pmsg)
                 elif t in ("structure_stop", "time_stop", "absolute_stop"):
                     store.set(STRUCTURE_KEY, struct)
+                # ── v13：清仓 / 止损后自动解绑，恢复空仓状态 ──
+                if t in ("take_profit", "stop_loss", "structure_stop",
+                         "time_stop", "absolute_stop"):
+                    release_binding(cfg, store, now=now, reason=t)
+                    res["messages"].append("v13 已自动解绑持仓，恢复空仓状态（%s）" % t)
                 res["signals"].append({"type": t, "pushed": True})
             else:
                 (g.release_daily if (is_t or _low_bet) else g.release)(
@@ -3967,6 +4071,530 @@ def start_scheduler(cfg=None, interval=None):
         LOG.warning("调度器启动失败：%s", e)
         return None
     return s
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# v13.0 数据层：动态共振历史 / 同时段量比量价估算 / 数据新鲜度 / 折溢价 /
+#               唯一轨道上下文 / 信号—持仓绑定与分账（全部兼容 Supabase KV）
+# ══════════════════════════════════════════════════════════════════════════════
+VP_TIMER_KEY = "v13_vp_red_timer"          # 量价红灯连续计时（起始时间戳）
+TRADE_PLAN_KEY = "v13_trade_plans"         # 待确认交易计划 + 当日确认状态
+POSITION_BINDINGS_KEY = "v13_bindings"     # 持仓绑定 / 分账
+OV_VOL_KEY = "v13_ov_vol_history"          # 外围 20 日日收益率序列（按天缓存）
+
+
+def _min_em_ndays(cfg, ndays=5):
+    """东方财富 trends2 多日分时：返回 {日期: [{'time','price','volume'}...]}。
+
+    f51 时间(带日期) / f52 价 / f53 均价 / f54 量(部分源为累计量) / f55 额。
+    normalize_volumes() 兼容累计量与分钟量两种口径。
+    """
+    js = _jget("https://push2his.eastmoney.com/api/qt/stock/trends2/get",
+               params={"secid": _em_secid(_code(cfg.get("symbol"))), "ndays": str(ndays),
+                       "iscr": "0", "iscca": "0",
+                       "fields1": "f1,f2,f3,f4,f5,f6,f7,f8",
+                       "fields2": "f51,f52,f53,f54,f55,f56,f57,f58"},
+               headers=EM_REF, timeout=6)
+    arr = ((js or {}).get("data") or {}).get("trends") or []
+    groups = {}
+    for line in arr:
+        p = str(line).split(",")
+        if len(p) < 4:
+            continue
+        stamp = str(p[0])
+        date, tm = (stamp[:10], stamp[-5:]) if len(stamp) >= 15 else ("", stamp[-5:])
+        pr = _num(p[1])
+        if pr is None or pr <= 0:
+            continue
+        groups.setdefault(date or "unknown", []).append(
+            {"time": tm, "price": pr, "volume": max(0.0, safe_float(p[3]))})
+    out = {}
+    for date, rows in groups.items():
+        v = normalize_volumes(rows)
+        out[date] = [{"time": r["time"], "price": r["price"], "volume": x}
+                     for r, x in zip(rows, v)]
+    return out
+
+
+def same_period_vol_ratio(cfg, minutes=None, snap=None, now=None):
+    """同时段比较量比（严禁「当天累计量 / 20日全天均量」直接比较）。
+
+    主口径 A：当前累计成交量 / 过去 5 日同一时刻累计均量的均值。
+    备用口径 B：近 20 分钟滚动均量 / 过去 5 日同 20 分钟均量。
+    返回 {"vol_ratio","basis","basis_key","current_cum","baseline_cum",
+          "rolling","baseline_rolling","shrink_ratio","shrink_ok","available","notes"}
+    """
+    now = now or now_cn()
+    cfg = cfg if isinstance(cfg, dict) else {}
+    md = minutes if isinstance(minutes, dict) else {}
+    rows = md.get("rows") or []
+    cur = normalize_volumes(rows)
+    today = rules.today_key(now)
+    cur_cum = sum(cur)
+    hhmm = (rows[-1].get("time") if rows else None) or now.strftime("%H:%M")
+    roll_n = int(safe_float(cfg.get("vp_rolling_minutes", 20), 20))
+    days = int(safe_float(cfg.get("vp_same_period_days", 5), 5))
+    shrink_r = safe_float(cfg.get("vp_shrink_ratio", 0.4), 0.4)
+    out = {"vol_ratio": None, "basis": rules.V13_BASIS_CUM, "basis_key": "cum",
+           "current_cum": cur_cum, "baseline_cum": None,
+           "rolling": (sum(cur[-roll_n:]) / max(1, len(cur[-roll_n:]))) if cur else None,
+           "baseline_rolling": None, "shrink_ratio": None, "shrink_ok": False,
+           "available": False, "samples": 0, "hhmm": hhmm,
+           "notes": [], "days": days, "rolling_minutes": roll_n}
+    hist = {}
+    try:
+        hist = _min_em_ndays(cfg, max(days + 1, 5))
+    except Exception as e:
+        out["notes"].append("5日分时历史接口失败：%s" % str(e)[:80])
+    prev = {d: r for d, r in (hist or {}).items() if d and d != today and d != "unknown"}
+    base_cums, base_rolls = [], []
+    for d, r in sorted(prev.items())[-days:]:
+        cut = [x["volume"] for x in r if str(x.get("time") or "") <= hhmm]
+        if cut:
+            base_cums.append(sum(cut))
+        w = [x["volume"] for x in r if str(x.get("time") or "") <= hhmm][-roll_n:]
+        if w:
+            base_rolls.append(sum(w) / len(w))
+    out["samples"] = len(base_cums)
+    if base_cums and sum(base_cums) > 0 and cur_cum > 0:
+        bc = sum(base_cums) / len(base_cums)
+        out["baseline_cum"], out["vol_ratio"] = bc, cur_cum / bc
+        out["basis"], out["basis_key"] = rules.V13_BASIS_CUM, "cum"
+        out["available"] = True
+        out["notes"].append("采用口径 A（同时段累计）：当前累计量 %.0f / 过去%d日同一时刻累计均量 %.0f = 量比 %.2f"
+                            % (cur_cum, len(base_cums), bc, out["vol_ratio"]))
+    elif base_rolls and sum(base_rolls) > 0 and out["rolling"]:
+        br = sum(base_rolls) / len(base_rolls)
+        out["baseline_rolling"], out["vol_ratio"] = br, out["rolling"] / br
+        out["basis"], out["basis_key"] = rules.V13_BASIS_ROLL, "roll"
+        out["available"] = True
+        out["notes"].append("采用口径 B（同时段滚动）：近%d分钟滚动均量 %.0f / 过去%d日同窗口均量 %.0f = 量比 %.2f"
+                            % (roll_n, out["rolling"], len(base_rolls), br, out["vol_ratio"]))
+    else:
+        out["notes"].append("同时段历史样本不足，量比不可得 → 量价黄灯盲区防守")
+    if out["vol_ratio"] is not None:
+        out["shrink_ratio"] = out["vol_ratio"]
+        out["shrink_ok"] = out["vol_ratio"] < shrink_r
+        out["notes"].append("同时段缩量口径：量比 %.2f %s 基准 %.0f%%（轨道一建仓阈值）"
+                            % (out["vol_ratio"], "<" if out["shrink_ok"] else "≥", shrink_r * 100))
+    return out
+
+
+def data_freshness(cfg, *, snap=None, ov=None, sent=None, now=None):
+    """行情 > 60 秒、外围 > 5 分钟、新闻 > 30 分钟视为缺失。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    now = now or now_cn()
+    ts = now.timestamp()
+    snap, ov, sent = snap or {}, ov or {}, sent or {}
+    q_age = ts - safe_float(snap.get("at_ts"), ts)
+    live = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+    o_age = ts - safe_float(live.get("at_ts"), ts)
+    n_age = ts - safe_float(sent.get("at_ts"), ts)
+    q_lim = safe_float(cfg.get("freshness_quote_seconds", 60), 60)
+    o_lim = safe_float(cfg.get("freshness_overseas_seconds", 300), 300)
+    n_lim = safe_float(cfg.get("freshness_news_seconds", 1800), 1800)
+    quote = bool(snap.get("price") and not snap.get("stale") and q_age <= q_lim)
+    overseas = bool(live and o_age <= o_lim)
+    news = bool(sent.get("score") is not None and n_age <= n_lim)
+    notes = ["行情新鲜度 %.0fs/%ds → %s" % (q_age, q_lim, "正常" if quote else "缺失"),
+             "外围新鲜度 %.0fs/%ds → %s" % (o_age, o_lim, "正常" if overseas else "缺失"),
+             "新闻新鲜度 %.0fs/%ds → %s" % (n_age, n_lim, "正常" if news else "缺失（按未知，黄灯，不单独一票否决）")]
+    return {"quote": quote, "overseas": overseas, "news": news,
+            "quote_age": q_age, "overseas_age": o_age, "news_age": n_age,
+            "limits": {"quote": q_lim, "overseas": o_lim, "news": n_lim},
+            "notes": notes}
+
+
+def fetch_premium(cfg, snap=None, now=None):
+    """折溢价率（尽力抓取；缺失或 > premium_block 时空仓建仓静默，日志提示）。"""
+    now = now or now_cn()
+    out = {"available": False, "premium": None, "reason": "", "at": iso_cn(now)}
+    code = _code(cfg.get("symbol"))
+    try:
+        js = _jget("https://push2.eastmoney.com/api/qt/stock/get",
+                   params={"secid": _em_secid(code),
+                           "fields": "f43,f57,f58,f60,f71,f84,f85,f86,f92,f116,f117,f162,f167,f168,f169,f170,f171"},
+                   headers=EM_REF, timeout=5)
+        d = ((js or {}).get("data") or {})
+        price = safe_float(d.get("f43"), 0) / 1000.0 if d.get("f43") else 0
+        iopv = None
+        for k in ("f162", "f167", "f168", "f169", "f170", "f171"):
+            v = _num(d.get(k))
+            if v and 0.1 < v < 100:
+                iopv = v / 1000.0 if v > 100 else v
+                break
+        if price > 0 and iopv and iopv > 0:
+            out.update({"available": True, "premium": (price - iopv) / iopv,
+                        "reason": "现价 %.4f / IOPV %.4f" % (price, iopv), "price": price, "iopv": iopv})
+        else:
+            out["reason"] = "IOPV / 折溢价字段不可得（免费源不稳定）"
+    except Exception as e:
+        out["reason"] = "折溢价接口异常：" + str(e)[:80]
+    if not out["available"]:
+        out["reason"] += " → 折溢价率数据缺失：空仓建仓静默（日志提示）"
+    return out
+
+
+def overseas_daily_returns(cfg, store=None, now=None, force=False):
+    """各外围品种过去 20 个完整交易日日收益率（百分数），抓不到则该品种留空 → 回退固定阈值。
+
+    腾讯美股日K 可稳定取英伟达；指数类尽力尝试，失败即走「样本不足，使用保守固定阈值」。
+    按天缓存到 Supabase KV，页面每 3 秒重绘不打爆接口。
+    """
+    now = now or now_cn()
+    store = store or StateStore(cfg)
+    today = rules.today_key(now)
+    if not force:
+        try:
+            c = store.get(OV_VOL_KEY, {}) or {}
+            if isinstance(c, dict) and c.get("date") == today and isinstance(c.get("vol_map"), dict):
+                return dict(c["vol_map"])
+        except Exception:
+            pass
+    vol_map = {}
+    specs = {"nvda_pct": "usNVDA", "nq_pct": "usNQ", "sox_fut_pct": "usSOX",
+             "nikkei_pct": "b_NKY", "kospi_pct": "b_KOSPI", "sox_pct": "usSOX"}
+    for key, sym in specs.items():
+        try:
+            js = _jget("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                       params={"param": "%s,day,,,%d,qfq" % (sym, int(safe_float(cfg.get("macro_vol_window", 20), 20)) + 6)},
+                       timeout=5)
+            node = ((js or {}).get("data") or {}).get(sym) or {}
+            arr = node.get("qfqday") or node.get("day") or []
+            closes = [safe_float(x[2]) for x in arr if isinstance(x, (list, tuple)) and len(x) > 2]
+            closes = [x for x in closes if x > 0]
+            rets = [(closes[i] / closes[i - 1] - 1) * 100 for i in range(1, len(closes))]
+            if len(rets) >= int(safe_float(cfg.get("macro_vol_window", 20), 20)):
+                vol_map[key] = rets[-int(safe_float(cfg.get("macro_vol_window", 20), 20)):]
+        except Exception as e:
+            LOG.warning("外围波动率历史 %s 抓取失败（回退固定阈值）：%s", key, str(e)[:80])
+    try:
+        store.set(OV_VOL_KEY, {"date": today, "at": iso_cn(now), "vol_map": vol_map})
+    except Exception:
+        pass
+    return vol_map
+
+
+def fetch_volprice(cfg, snap=None, minutes=None, store=None, now=None, fresh=None):
+    """量价估算（放弃不稳定的 ETF 主力资金流接口）+ 红灯 10 分钟连续计时。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    now = now or now_cn()
+    store = store or StateStore(cfg)
+    snap, minutes = snap or {}, minutes or {}
+    fresh = fresh if isinstance(fresh, dict) else {}
+    phase = market_phase(cfg, now)
+    sp = same_period_vol_ratio(cfg, minutes, snap, now)
+    price = safe_float(snap.get("price"), 0)
+    vwap = safe_float(minutes.get("vwap"), 0) or _vwap_from_snapshot(snap) or 0
+    quote_fresh = bool(fresh.get("quote", True))
+    try:
+        timer = store.get(VP_TIMER_KEY, {}) or {}
+    except Exception:
+        timer = {}
+    timer = timer if isinstance(timer, dict) else {}
+    since = safe_float(timer.get("since"), 0)
+    red_minutes = max(0.0, (now.timestamp() - since) / 60.0) if since > 0 else 0.0
+    kw = dict(price=price, vwap=vwap, vol_ratio=sp.get("vol_ratio"),
+              basis=sp.get("basis"), now=now, phase=phase, fresh=quote_fresh)
+    probe = rules.v13_volprice(cfg, red_minutes=red_minutes, **kw)
+    if probe["timer_should_clear"] and since:
+        timer, since, red_minutes = {"at": iso_cn(now), "since": 0}, 0, 0.0
+    elif probe["timer_should_start"] and not since:
+        since = now.timestamp()
+        timer = {"at": iso_cn(now), "since": since}
+    vp = rules.v13_volprice(cfg, red_minutes=red_minutes, **kw)
+    try:
+        store.set(VP_TIMER_KEY, timer)
+    except Exception:
+        pass
+    vp.update({"same_period": sp, "timer": timer, "phase": phase,
+               "quote_fresh": quote_fresh, "fresh": fresh,
+               "basis": sp.get("basis"), "basis_key": sp.get("basis_key"),
+               "updated_at": iso_cn(now)})
+    return vp
+
+
+def _v13_minutes_ctx(cfg, snap, minutes, vwap):
+    """从分时序列推算：站稳 VWAP 分钟数 / 回踩 VWAP 不破 / 全程 VWAP 上方 / 振幅与反弹。"""
+    rows = (minutes or {}).get("rows") or []
+    v = normalize_volumes(rows)
+    prices = [safe_float(r.get("price")) for r in rows]
+    stable, above_all, pullback = 0, bool(prices), False
+    avg_vol = (sum(v) / len(v)) if v else 0
+    for i, p in enumerate(prices):
+        if p > 0 and vwap > 0:
+            if p > vwap:
+                stable += 1
+            else:
+                stable = 0
+                above_all = False
+            if abs(p - vwap) / max(vwap, 1e-9) <= 0.001 and (v[i] if i < len(v) else 0) <= avg_vol * 0.8:
+                pullback = True
+    hi = max([p for p in prices if p > 0] or [0])
+    lo = min([p for p in prices if p > 0] or [0])
+    price = safe_float((snap or {}).get("price"), 0)
+    amplitude = ((hi - lo) / lo * 100) if lo > 0 else 0.0
+    bounce = ((price - lo) / lo * 100) if lo > 0 else 0.0
+    return {"vwap_stable_minutes": stable, "above_vwap_always": above_all,
+            "pullback_ok": pullback, "amplitude_pct": amplitude, "bounce_pct": bounce,
+            "day_high": hi, "day_low_intraday": lo, "avg_vol": avg_vol}
+
+
+def build_v13_context(cfg, *, snap=None, minutes=None, bars=None, ov=None, sent=None,
+                      store=None, now=None, score=None, extra=None):
+    """组装 v13 全部裁决上下文，供 run_once / app.py 直接 mctx.update() 使用。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    now = now or now_cn()
+    store = store or StateStore(cfg)
+    snap, minutes, ov, sent = snap or {}, minutes or {}, ov or {}, sent or {}
+    ex = extra if isinstance(extra, dict) else {}
+    fresh = data_freshness(cfg, snap=snap, ov=ov, sent=sent, now=now)
+    vp = fetch_volprice(cfg, snap, minutes, store, now, fresh)
+    dyn = rules.dynamic_thresholds(overseas_daily_returns(cfg, store, now), cfg)
+    live = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+    fstat = live.get("fetch_status") if isinstance(live.get("fetch_status"), dict) else {}
+    macro = rules.v13_macro(ov, cfg, dyn=dyn, fstat=fstat,
+                            score=score if score is not None else sent.get("score"),
+                            fresh=fresh, now=now)
+    prem = ex.get("premium") or fetch_premium(cfg, snap, now)
+    premium = prem.get("premium") if isinstance(prem, dict) else None
+    sp = vp.get("same_period") or {}
+    vwap = safe_float(minutes.get("vwap"), 0) or _vwap_from_snapshot(snap) or 0
+    price = safe_float(snap.get("price"), 0)
+    mrows = _v13_minutes_ctx(cfg, snap, minutes, vwap)
+    bars = bars or []
+    prev_close = safe_float(snap.get("pre_close"), 0)
+    prev_low = safe_float(ex.get("prev_low"), 0) or (safe_float(bars[-2].get("low")) if len(bars) >= 2 else 0)
+    day_low = safe_float(snap.get("low"), 0) or safe_float(ex.get("day_low"), 0) or mrows["day_low_intraday"]
+    pct = safe_float(snap.get("pct"), 0)
+    loc = ex.get("location") if isinstance(ex.get("location"), dict) else {}
+    reg = ex.get("regime") if isinstance(ex.get("regime"), dict) else {}
+    pos = ex.get("position") if isinstance(ex.get("position"), dict) else {}
+    plan_state = trade_plan_state(store, now)
+    reversal = bool(mrows["amplitude_pct"] > safe_float(cfg.get("reversal_amplitude_pct", 5.0), 5.0)
+                    and mrows["bounce_pct"] > safe_float(cfg.get("reversal_bounce_pct", 3.0), 3.0))
+    ctx = {
+        "now": now, "price": price, "vwap": vwap, "pct": pct,
+        "day_low": day_low, "prev_low": prev_low,
+        "prev_low_broken": bool(prev_low > 0 and day_low > 0 and day_low < prev_low),
+        "cash": safe_float(pos.get("cash"), 0),
+        "bounce_pct": ((price - day_low) / day_low * 100) if day_low > 0 else 0.0,
+        "shrink_ok": bool(sp.get("shrink_ok")), "basis": sp.get("basis"),
+        "bounce_ok": bool(day_low > 0 and price > day_low * (1 + safe_float(cfg.get("chase_bounce_pct", 0.5), 0.5) / 100)),
+        "above_vwap": bool(price > 0 and vwap > 0 and price > vwap),
+        "squeeze_blocked": bool(pct > safe_float(cfg.get("squeeze_index_pct", 3.0), 3.0)
+                                and mrows["above_vwap_always"]),
+        "vp_level": vp["level"], "macro_level": macro["level"],
+        "premium": premium, "regime": reg.get("regime") or "shock",
+        "pullback_ok": bool(mrows["pullback_ok"]),
+        "vwap_stable_minutes": mrows["vwap_stable_minutes"],
+        "location_factor": safe_float(loc.get("amount_factor"), 1.0),
+        "location_high": bool(loc.get("high")), "location_low": bool(loc.get("low")),
+        "reversal_exemption": reversal,
+        "gap_up_block": bool(ex.get("gap_up_block")), "gap_down_block": bool(ex.get("gap_down_block")),
+        "plan_state": plan_state,
+    }
+    tracks = rules.v13_tracks(cfg, ctx) if int(safe_float(cfg.get("track_mode_enabled", 1), 1)) == 1 else {}
+    notes = ["动态共振：" + "；".join(dyn["notes"][:3]),
+             "量价口径：" + "；".join(sp.get("notes") or [])[:220],
+             "数据新鲜度：" + "；".join(fresh["notes"]),
+             "折溢价率：" + str(prem.get("reason") or "—")]
+    return {"vp13": vp, "macro13": macro, "freshness": fresh, "dyn": dyn,
+            "v13_tracks": tracks, "premium": prem, "v13_same_period": sp,
+            "v13_phase": market_phase(cfg, now), "v13_ctx": ctx,
+            "v13_minutes_ctx": mrows, "v13_notes": notes}
+
+
+# ── 信号—持仓绑定 / 分账 / 当日确认状态 ────────────────────────────────────
+def trade_plan_state(store=None, now=None, cfg=None):
+    """当日待确认交易计划与确认状态（date 不符自动重置）。"""
+    cfg = cfg or {}
+    store = store or StateStore(cfg)
+    now = now or now_cn()
+    today = rules.today_key(now)
+    try:
+        st = store.get(TRADE_PLAN_KEY, {}) or {}
+    except Exception:
+        st = {}
+    if not isinstance(st, dict) or st.get("date") != today:
+        st = {"date": today, "plans": [], "locked_track": "", "confirmed": False,
+              "confirmed_plan_id": "", "updated_at": iso_cn(now)}
+    st.setdefault("plans", [])
+    return st
+
+
+def _v13_plan_id(track, now):
+    return "%s-%s-%s" % (rules.today_key(now), track, now.strftime("%H%M%S"))
+
+
+def create_trade_plan(cfg, store, track_result, *, now=None, snap=None, vwap=None):
+    """信号触发时只生成「待确认交易计划」，等待人工在券商 APP 确认。
+
+    同一交易计划 30 分钟内不重复生成（也不重复推送）。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    store = store or StateStore(cfg)
+    now = now or now_cn()
+    tr = track_result if isinstance(track_result, dict) else {}
+    plan = dict(tr.get("plan") or {})
+    if not tr.get("allowed") or not plan:
+        return None, "轨道未放行，不生成待确认交易计划"
+    st = trade_plan_state(store, now, cfg)
+    cd = safe_float(cfg.get("push_cooldown_minutes", 30), 30) * 60
+    for p in st["plans"]:
+        if (p.get("track") == plan.get("track") and
+                now.timestamp() - safe_float(p.get("at_ts"), 0) < cd and
+                p.get("status") in ("pending", "pushed")):
+            return dict(p), "同一交易计划 30 分钟冷却中，不重复推送"
+    pid = _v13_plan_id(str(plan.get("track") or "track1"), now)
+    rec = {"plan_id": pid, "status": "pending", "at": iso_cn(now), "at_ts": now.timestamp(),
+           "date": rules.today_key(now), "time": now.strftime("%H:%M"),
+           "track": plan.get("track"), "tag": plan.get("tag"), "amount": plan.get("amount"),
+           "trigger_price": plan.get("price"), "vwap": vwap if vwap is not None else plan.get("vwap"),
+           "frozen_stop_line": plan.get("frozen_stop_line"),
+           "stop_space_pct": plan.get("stop_space_pct"),
+           "take_profit_pct": plan.get("take_profit_pct"),
+           "take_profit_line": plan.get("take_profit_line"),
+           "abs_stop_pct": plan.get("abs_stop_pct"), "premium": plan.get("premium"),
+           "basis": plan.get("basis"), "checks": tr.get("checks") or [],
+           "manual_confirm_required": True}
+    st["plans"] = (st["plans"] + [rec])[-30:]
+    st["updated_at"] = iso_cn(now)
+    store.set(TRADE_PLAN_KEY, st)
+    return rec, "已生成待确认交易计划（未锁定任何轨道，等待人工在券商APP成交后确认）"
+
+
+def mark_plan_pushed(cfg, store, plan_id, *, now=None):
+    st = trade_plan_state(store, now, cfg)
+    for p in st["plans"]:
+        if p.get("plan_id") == plan_id:
+            p["status"] = "pushed"
+            p["pushed_at"] = iso_cn(now or now_cn())
+    store.set(TRADE_PLAN_KEY, st)
+    return st
+
+
+def confirm_trade_plan(cfg, store, plan_id, fill_price, fill_qty, *, now=None, force=False):
+    """【确认已买入】：按实际成交价重算校验 → 绑定持仓 → 标记当日已确认。
+
+    风控不达标时仍可记录为「人工强制单」（force=True），持仓卡标明人工强制。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    store = store or StateStore(cfg)
+    now = now or now_cn()
+    st = trade_plan_state(store, now, cfg)
+    rec = next((p for p in st["plans"] if p.get("plan_id") == plan_id), None)
+    if rec is None:
+        return {"ok": False, "message": "未找到该交易计划"}
+    plan = dict(rec)
+    plan["price"] = safe_float(fill_price, 0) or plan.get("trigger_price")
+    v = rules.v13_validate_fill(plan, fill_price, cfg)
+    forced = bool(v["forced"])
+    if forced and not force:
+        return {"ok": False, "message": v["message"] + "；可勾选「人工强制记录」继续",
+                "validation": v, "need_force": True}
+    rec.update({"status": "confirmed", "fill_price": safe_float(fill_price, 0),
+                "fill_qty": int(safe_float(fill_qty, 0)), "confirmed_at": iso_cn(now),
+                "validation": v, "forced": forced})
+    st["locked_track"] = str(rec.get("track") or "")
+    st["confirmed"] = True
+    st["confirmed_plan_id"] = plan_id
+    st["updated_at"] = iso_cn(now)
+    store.set(TRADE_PLAN_KEY, st)
+    # 绑定持仓 / 分账（波段仓与做T底仓分开记账；当日买入 T+1 冻结）
+    try:
+        bind = store.get(POSITION_BINDINGS_KEY, {}) or {}
+    except Exception:
+        bind = {}
+    bind = bind if isinstance(bind, dict) else {}
+    q = int(safe_float(fill_qty, 0))
+    band = {"plan_id": plan_id, "track": rec.get("track"),
+            "tag": rec.get("tag"), "cost": safe_float(fill_price, 0), "qty": q,
+            "frozen_stop_line": rec.get("frozen_stop_line"),
+            "take_profit_line": rec.get("take_profit_line"),
+            "take_profit_pct": rec.get("take_profit_pct"),
+            "abs_stop_pct": rec.get("abs_stop_pct"), "forced": forced,
+            "at": iso_cn(now), "date": rules.today_key(now)}
+    bind["band"] = band
+    bind["frozen_today_qty"] = int(safe_float(bind.get("frozen_today_qty"), 0)) + q
+    bind["updated_at"] = iso_cn(now)
+    store.set(POSITION_BINDINGS_KEY, bind)
+    return {"ok": True, "message": ("人工强制单已记录（风控不达标仍可记录）：" + v["message"]
+                                    if forced else "实际成交价风控校验通过，持仓已绑定"),
+            "validation": v, "forced": forced, "binding": band,
+            "locked_track": st["locked_track"],
+            "note": "已确认买入，当天不再重复生成空仓建仓计划；清仓或止损后自动解绑"}
+
+
+def ignore_trade_plan(cfg, store, plan_id, *, now=None):
+    """【忽略/放弃本次】→ 解锁，可继续生成新的待确认计划。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    store = store or StateStore(cfg)
+    st = trade_plan_state(store, now, cfg)
+    hit = False
+    for p in st["plans"]:
+        if p.get("plan_id") == plan_id and p.get("status") in ("pending", "pushed"):
+            p["status"] = "ignored"
+            p["ignored_at"] = iso_cn(now or now_cn())
+            hit = True
+    if hit and not st.get("confirmed"):
+        st["locked_track"] = ""
+        st["updated_at"] = iso_cn(now or now_cn())
+    store.set(TRADE_PLAN_KEY, st)
+    return {"ok": hit, "unlocked": bool(hit and not st.get("confirmed")),
+            "message": "已忽略，解锁，可继续生成新的待确认计划" if hit else "计划不存在或已确认/已忽略"}
+
+
+def bound_position_view(store=None, position=None, cfg=None, now=None):
+    """持仓卡片：轨道标签 / 成本 / 份数 / 冻结止损 / 对应止盈 / 可用底仓 / 今日冻结份数。"""
+    cfg = cfg or {}
+    store = store or StateStore(cfg)
+    pos = position if isinstance(position, dict) else {}
+    qty = int(safe_float(pos.get("qty"), 0))
+    try:
+        bind = store.get(POSITION_BINDINGS_KEY, {}) or {}
+    except Exception:
+        bind = {}
+    bind = bind if isinstance(bind, dict) else {}
+    band = bind.get("band") if isinstance(bind.get("band"), dict) else {}
+    frozen = int(safe_float(bind.get("frozen_today_qty"), 0))
+    band_qty = int(safe_float(band.get("qty"), 0))
+    # 波段仓 = 绑定轨道的持仓（含当日买入、T+1 冻结的部分）；
+    # 可做T底仓 = 总份数 - 波段仓（波段仓未清仓前默认不做T）。
+    # frozen_today_qty 只是波段仓中「今日买入」的展示量，绝不重复扣减，避免混账。
+    t_base = max(0, qty - band_qty)
+    track = str(band.get("track") or "")
+    label = ("人工强制" if band.get("forced") else
+             "轨道一" if track == "track1" else "未绑定")
+    sell = rules.v13_sell_rules(track or None, cfg)
+    return {"label": label, "track": track or "unbound", "cost": safe_float(band.get("cost"), pos.get("cost", 0)),
+            "qty": qty, "band_qty": band_qty, "frozen_stop_line": band.get("frozen_stop_line"),
+            "take_profit_line": band.get("take_profit_line"),
+            "take_profit_pct": band.get("take_profit_pct"),
+            "abs_stop_pct": band.get("abs_stop_pct"),
+            "available_t_base_qty": t_base, "frozen_today_qty": frozen,
+            "forced": bool(band.get("forced")), "plan_id": band.get("plan_id"),
+            "sell_rules": sell, "notes": sell["notes"],
+            "t_plus_one_note": "当日买入份数一律 T+1 冻结，不能拿来平T",
+            "split_note": "波段仓（轨道一/二）与做T底仓分开记账；波段仓未清仓前默认不做T"}
+
+
+def release_binding(cfg=None, store=None, *, now=None, reason="清仓/止损"):
+    """清仓或止损后自动解绑，恢复空仓状态。"""
+    cfg = cfg or {}
+    store = store or StateStore(cfg)
+    now = now or now_cn()
+    try:
+        bind = store.get(POSITION_BINDINGS_KEY, {}) or {}
+    except Exception:
+        bind = {}
+    bind = bind if isinstance(bind, dict) else {}
+    bind["band"] = {}
+    bind["frozen_today_qty"] = 0
+    bind["updated_at"] = iso_cn(now)
+    bind["release_reason"] = reason
+    store.set(POSITION_BINDINGS_KEY, bind)
+    return {"ok": True, "message": "已自动解绑，恢复空仓状态（%s）" % reason}
 
 
 def _main():
