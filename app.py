@@ -999,7 +999,7 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
     _hs = store.get(bot.HIGH_SILENCE_KEY, {}) or {}
     if _hs.get("ui_only"):
         _ovrows.append(_row("高危风控静默（仅 UI）", '<span class="mini">%s 触发 ｜ '
-                            '风控状态变化已取消微信推送，不占额度</span>'
+                            '红灯/黄灯/风控静默/禁止买入已彻底取消微信推送，仅网页 UI 与折叠日志展示，不占额度</span>'
                             % esc(str(_hs.get("at") or ""))))
     # ── v13：动态共振阈值明细（每品种：今日动态阈值 / 固定极值 / 当前值 / 是否参与共振） ──
     _m13 = _tr.get("v13_macro") if isinstance(_tr, dict) else None
@@ -1026,6 +1026,12 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
                     rules.V13_LABELS[k] for k in (_m13["dyn"].get("fallback_keys") or [])))))
         _ovrows.append(_row("外围风控结论（v13 动态）", esc(
             "%s ｜ %s" % (_cons_label, str(_m13.get("reason") or ""))[:260])))
+        _ovrows.append(_row("　最终黄灯/红灯触发原因", '<span class="%s">%s</span>' % (
+            "warn" if _m13.get("level") != "green" else "ok",
+            esc(str(_m13.get("final_cause") or _m13.get("reason") or "无降级命中")[:300]))))
+        if _m13.get("news_reason"):
+            _ovrows.append(_row("　新闻情绪新鲜度", '<span class="mini">%s</span>'
+                                % esc(str(_m13["news_reason"]))))
     # ── v13：量价估算口径 + 数据新鲜度 ──
     _vp13 = _tr.get("v13_volprice") if isinstance(_tr, dict) else None
     if isinstance(_vp13, dict) and _vp13:
@@ -1036,10 +1042,21 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
         _ovrows.append(_row("量价三态 / 红灯计时", '<span class="mini">%s ｜ 红灯已连续 %.0f/%.0f 分钟 ｜ %s</span>'
             % (esc(str(_vp13.get("level") or "")), bot.safe_float(_vp13.get("red_minutes")),
                bot.safe_float(_vp13.get("persist"), 10), esc(rules.V13_VP_NOTE))))
+        _ovrows.append(_row("　量比状态", '<span class="%s">%s</span>' % (
+            "warn" if _vp13.get("not_ready") else "ok",
+            esc("数据未就绪，等待同时段比较口径；现价/VWAP 正常，不因量比暂缺暂停空仓建仓"
+                if _vp13.get("not_ready") else
+                "已就绪（同时段比较口径）%.2f" % bot.safe_float(_vp13.get("vol_ratio"))))))
+        _ovrows.append(_row("　量价最终触发原因", '<span class="mini">%s</span>'
+                            % esc(str(_vp13.get("final_cause") or "；".join(_vp13.get("hits") or []) or "")[:300])))
     _fr13 = _tr.get("v13_freshness") if isinstance(_tr, dict) else None
     if isinstance(_fr13, dict) and _fr13:
         for _n in (_fr13.get("notes") or []):
             _ovrows.append(_row("　数据新鲜度", '<span class="mini">%s</span>' % esc(str(_n))))
+        if _fr13.get("news_reason"):
+            _ovrows.append(_row("　新闻情绪缓存口径", '<span class="mini">%s ｜ 非交易时段不因新闻未更新亮黄灯；'
+                                '只有接口失败/返回空/异常才按未知处理</span>'
+                                % esc(str(_fr13["news_reason"]))))
     _t13 = (ruled["market_context"].get("v13_tracks") or {}) if isinstance(ruled, dict) else {}
     if _t13:
         _ovrows.append(_row("唯一轨道时间", '<span class="mini">%s</span>' % esc(
@@ -1061,9 +1078,11 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
             % (bot.safe_float(_pl1.get("bounce_pct")), esc(str(_pl1.get("window") or "未进入")))))
         _ovrows.append(_row("　同时段量价口径", '<span class="mini">%s ｜ 严禁用当天累计成交量 / 20日全天均量直接比较</span>'
             % esc(str(_pl1.get("basis") or rules.V13_BASIS_CUM))))
-    _ovrows.append(_row("Server酱额度守护（v14）",
-        '<span class="mini">仅买卖信号 / 首次高危静默 / 连续断连告警；30 分钟冷却；每日 ≤5 条；'
-        '达上限仅本地记录不调用 API；不推日报 / 新闻扫描 / 风控状态变化</span>'))
+    _ovrows.append(_row("Server酱额度守护（v15）",
+        '<span class="mini">仅实际可执行买入信号 / 做T信号 / 止盈止损清仓 / 连续断连告警（每日最多 1 次）；'
+        '空仓建仓 13:30-14:50、做T首动作 10:00-11:30、闭环 13:00-14:50；'
+        '已过 14:50 且空仓关闭当日信号引擎；30 分钟冷却、每日 ≤5 条、达上限仅本地记录；'
+        '红灯/黄灯/高危风控静默/今日禁止买入/日报/新闻扫描一律不推微信</span>'))
     _ovrows.append(_row("新闻情绪扫描结果（仅 UI）",
                         '<span class="mini">%s ｜ 刹车 %s ｜ 已取消微信推送</span>'
                         % (esc(str((macro or {}).get("scan_reason") or (macro or {}).get("reason") or "本轮无重大利空")),
@@ -1134,7 +1153,7 @@ with st.expander("🔍 点击查看底层计算日志", expanded=False):
         _card("1", "数据源抓取结果", "外围水温 · 红涨绿跌", _ovrows) +
         _card("2", "结构计算过程", "止损 / 仓位 / 防追跌", _srows) +
         _card("3", "资金流计算过程", "否决器 / 方向闸门", _frows) +
-        _card("4", "v14 风控明细", "动态共振 / 量价 / 唯一轨道 / 新鲜度",
+        _card("4", "v15 风控明细", "动态共振 / 量价 / 唯一轨道 / 新鲜度",
               [_row("量价估算（非真实主力资金）", '<span class="mini">%s</span>' % esc(rules.V13_VP_NOTE)),
                _row("折叠日志说明", '<span class="mini">每个品种的今日动态共振阈值 / 固定极值阈值 / 当前值 / '
                     '是否参与共振见上方「数据源抓取结果」卡片；日志明确标注同时段比较口径</span>')])),

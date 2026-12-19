@@ -507,13 +507,21 @@ def light_transition_text(prev, cur, now=None, reason=""):
     now = now or now_cn()
     stamp = "[%s]" % now.strftime("%H:%M")
     a, b = LIGHT_CN[prev], LIGHT_CN[cur]
+    detail = str(reason or "").replace("\n", " ").strip()
+    # v15：升级归因必须与实际命中一致。外围指标未触发极值/共振时，
+    # 严禁写「外围风险恶化」；正确写「新闻情绪数据超时/未知，触发黄灯盲区防守；
+    # 外围指标未触发极值/共振」，避免卡片标题说新闻超时、底部日志说外围恶化。
+    _ov_hit = any(k in detail for k in ("固定极值", "动态共振", "共振触发", "极值触发", "共振下跌"))
+    _news_unknown = any(k in detail for k in ("新闻情绪数据", "超时/未知", "按未知"))
     if LIGHT_RANK[cur] < LIGHT_RANK[prev]:
         head = "外围情绪修复，宏观风控由%s降级为%s" % (a, b)
         act = "已重新允许寻找买点" if cur == LIGHT_GREEN else "改为苛刻放行"
+    elif _news_unknown and not _ov_hit:
+        head = "新闻情绪数据超时/未知，触发黄灯盲区防守；外围指标未触发极值/共振（由%s升级为%s）" % (a, b)
+        act = "已提高建仓门槛" if cur == LIGHT_YELLOW else "已掐断当天全部买入信号"
     else:
         head = "外围风险恶化，宏观风控由%s升级为%s" % (a, b)
         act = "已掐断当天全部买入信号" if cur == LIGHT_RED else "已提高建仓门槛"
-    detail = str(reason or "").replace("\n", " ").strip()
     if len(detail) > 90:
         detail = detail[:90] + "…"
     return "%s %s，%s%s" % (stamp, head, act, ("（" + detail + "）") if detail else "")
@@ -987,7 +995,9 @@ def traffic_lights(cfg=None, *, market_context=None, macro_risk=None, overseas=N
     if fund_degrade and not (isinstance(vp13, dict) and vp13):
         notes.append("主力资金降级黄灯：" + FUND_DEGRADE_MSG + "（须极度缩量 + 结构脱离今日前低）")
     if isinstance(vp13, dict) and vp13 and vp13.get("missing"):
-        notes.append("量价估算盲区防守：核心行情缺失 → 黄灯，暂停所有空仓建仓（严禁用旧缓存冒充正常）")
+        notes.append("量价估算盲区防守：核心行情缺失（现价/VWAP/行情新鲜度）→ 黄灯，暂停所有空仓建仓（严禁用旧缓存冒充正常）")
+    if isinstance(vp13, dict) and vp13 and vp13.get("not_ready"):
+        notes.append("量比数据未就绪，等待同时段比较口径；现价/VWAP 正常，不因量比暂缺暂停空仓建仓")
     if isinstance(vp13, dict) and vp13 and vp13.get("red"):
         notes.append("量价红灯（放量下跌）：强制静默所有空仓建仓与正T低吸，允许反T高抛与止损提醒")
     if control["degrade_require"] and not degrade_ok:
@@ -2365,6 +2375,10 @@ V13_FALLBACK_KEY = {"sox_pct": "sox", "nq_pct": "nq", "nvda_pct": "nvda",
 V13_SAMPLE_NOTE = "样本不足，使用保守固定阈值"
 V13_US_KEYS = ("sox_fut_pct", "nvda_pct")      # 固定极值 6.0%（费半期指 / 英伟达夜盘）
 V13_ASIA_KEYS = ("nikkei_pct", "kospi_pct")    # 固定极值 5.0%（日经225 / 韩国KOSPI）
+# v15：费半期指无原生免费源（fetch_status=unsupported），属可选外围。
+# 确实拿不到时只是「不参与共振」，不得因此额外亮黄灯/红灯；盲区只认必需实时外围。
+V13_REQUIRED_LIVE_KEYS = ("nq_pct", "nvda_pct", "nikkei_pct", "kospi_pct")
+V13_OPTIONAL_LIVE_KEYS = ("sox_fut_pct",)
 V13_VP_NOTE = "量价估算，非真实主力资金，仅作风控压力表"
 V13_BASIS_CUM = "同时段比较：当前累计成交量 / 过去5日同一时刻累计均量的均值"
 V13_BASIS_ROLL = "同时段比较：近20分钟滚动均量 / 过去5日同20分钟均量"
@@ -2489,9 +2503,15 @@ def v13_macro(ov, cfg=None, *, dyn=None, fstat=None, score=None,
             resonance.append(k)
         if is_ext:
             extreme.append(k)
-        note = ("10:00 后隔夜SOX仅作 UI 展示，不参与动态共振计数与盘中实时降级"
-                if k == "sox_pct" and not sox_active else
-                "获取失败/盲区防守" if failed else "参与动态共振计数" if participate else "")
+        if k == "sox_pct" and not sox_active:
+            note = "10:00 后隔夜SOX仅作 UI 展示，不参与动态共振计数与盘中实时降级"
+        elif failed or (not good and k in V13_OPTIONAL_LIVE_KEYS):
+            note = ("数据源不支持（无原生免费源），当前值不参与共振，不构成数据盲区"
+                    if k in V13_OPTIONAL_LIVE_KEYS else "接口获取失败 → 数据盲区防守")
+        elif not good:
+            note = "当前值不可得，不参与共振"
+        else:
+            note = "参与动态共振计数" if participate else "不参与共振"
         details.append({"key": k, "label": V13_LABELS[k],
                         "current": float(v) if good else None,
                         "dyn_threshold": -t if t > 0 else None,
@@ -2512,23 +2532,31 @@ def v13_macro(ov, cfg=None, *, dyn=None, fstat=None, score=None,
     s_red = _as_float(cfg.get("light_sentiment_red", SENT_LIGHT_RED), SENT_LIGHT_RED)
     s_yel = _as_float(cfg.get("light_sentiment_yellow", SENT_LIGHT_YELLOW), SENT_LIGHT_YELLOW)
     sc = score if isinstance(score, (int, float)) and score == score else None
-    news_unknown = (sc is None or fresh.get("news") is False)
+    news_unknown = bool(fresh.get("news_unknown",
+                                  (sc is None or fresh.get("news") is False)))
     if sc is not None and sc < s_red:
         red_hits.append("国内新闻情绪 %+.2f < %+.2f（极度利空）" % (sc, s_red))
     elif sc is not None and sc < s_yel:
         yellow_hits.append("国内新闻情绪 %+.2f 落在 %+.2f ~ %+.2f" % (sc, s_red, s_yel))
+    _ov_triggered = bool(extreme or resonance)
     if news_unknown and not (sc is not None and sc < s_red):
-        yellow_hits.append("新闻情绪数据获取失败 / 超过 30 分钟未刷新（按未知处理，黄灯，不单独一票否决）"
-                           if fresh.get("news") is False or sc is None else "")
+        if not _ov_triggered:
+            yellow_hits.append("新闻情绪数据超时/未知，触发黄灯盲区防守；外围指标未触发极值/共振"
+                               + (("（" + str(fresh.get("news_reason") or "") + "）")
+                                  if fresh.get("news_reason") else ""))
+        else:
+            yellow_hits.append("新闻情绪数据超时/未知，按未知处理（黄灯，不单独一票否决）；"
+                               "外围同时命中：" + "、".join(
+                                   V13_LABELS[k] for k in dict.fromkeys(extreme + resonance)))
     yellow_hits = [x for x in yellow_hits if x]
     if not red_hits and len(resonance) == 1:
         k = resonance[0]
         yellow_hits.insert(0, "仅 1 个品种触发动态共振阈值（%s %s ≤ -%.2f%%），未形成共振"
                            % (V13_LABELS[k], overseas_pct_text(vals[k]), thr[k]))
     # 外围实时数据获取失败 → 红灯（数据盲区防守），严禁用旧缓存冒充正常
+    # v15：费半期指（可选外围）数据源不支持不算盲区；只有必需实时外围接口失败才走红灯盲区防守
     blind = bool(fresh.get("overseas") is False or
-                 any(str(fstat.get(k) or "") == "failed" for k in
-                     ("nq_pct", "nvda_pct", "sox_fut_pct", "nikkei_pct", "kospi_pct")))
+                 any(str(fstat.get(k) or "") == "failed" for k in V13_REQUIRED_LIVE_KEYS))
     if blind:
         red_hits.append("外围实时数据获取失败 → 红灯（数据盲区防守，严禁用旧缓存冒充正常）")
     suspended, sus_why = v13_suspended(now, cfg)
@@ -2537,6 +2565,10 @@ def v13_macro(ov, cfg=None, *, dyn=None, fstat=None, score=None,
         red_hits, yellow_hits = [], []
     level = LIGHT_RED if red_hits else LIGHT_YELLOW if yellow_hits else LIGHT_GREEN
     hits = red_hits + yellow_hits
+    # v15：明确最终黄灯/红灯触发原因，供折叠日志与状态切换日志同源展示，
+    # 杜绝「卡片标题说新闻超时、底部日志说外围恶化」的自相矛盾。
+    final_cause = ("；".join(hits) if hits else
+                   (sus_why if suspended else "外围指标未触发极值/共振，新闻情绪正常，正常放行"))
     reason = "；".join(hits) if hits else (
         sus_why if suspended else "外围与新闻情绪均未触发极值 / 共振 / 降级，正常放行")
     lines = ["判定：%s ｜ 隔夜SOX %s共振 ｜ 情绪 %s" %
@@ -2553,6 +2585,9 @@ def v13_macro(ov, cfg=None, *, dyn=None, fstat=None, score=None,
                         (" ｜ " + d["note"]) if d["note"] else ""))
     if dyn.get("fallback"):
         lines.append("⚠️ " + V13_SAMPLE_NOTE + "：" + "、".join(V13_LABELS[k] for k in dyn["fallback_keys"]))
+    if fresh.get("news_reason"):
+        lines.append("新闻情绪：" + str(fresh["news_reason"]))
+    lines.append("最终触发原因：" + final_cause)
     if suspended:
         lines.append("⏸ " + sus_why)
     return {"level": level, "red": level == LIGHT_RED, "yellow": level == LIGHT_YELLOW,
@@ -2562,6 +2597,7 @@ def v13_macro(ov, cfg=None, *, dyn=None, fstat=None, score=None,
             "resonance": resonance, "extreme": extreme, "participate": [d["key"] for d in details if d["participate"]],
             "blind": blind, "suspended": suspended, "suspend_reason": sus_why,
             "score": sc, "news_unknown": news_unknown,
+            "final_cause": final_cause, "news_reason": str(fresh.get("news_reason") or ""),
             "trigger_labels": [V13_LABELS[k] for k in dict.fromkeys(extreme + resonance)]}
 
 
@@ -2583,11 +2619,19 @@ def v13_volprice(cfg=None, *, price=None, vwap=None, vol_ratio=None,
     p = _as_float(price, 0) if price is not None else 0.0
     w = _as_float(vwap, 0) if vwap is not None else 0.0
     vr = _as_float(vol_ratio, 0) if vol_ratio is not None else None
-    missing = bool(p <= 0 or w <= 0 or vr is None or vr <= 0 or fresh is False or
+    # v15：核心行情缺失只认「现价 / VWAP / 行情新鲜度」，不再把量比暂 0 算作缺失。
+    # 现价、VWAP 正常而量比暂时为 0/None → 「数据未就绪」并等待，不按缺失黄灯、
+    # 不直接暂停空仓建仓；9:30-9:35 开盘宽限期内同样按未就绪等待。
+    warm = int(_as_float(cfg.get("vp_warmup_minutes", 5), 5))
+    mm = minutes_of(now)
+    in_warmup = bool(9 * 60 + 30 <= mm < 9 * 60 + 30 + warm)
+    vr_ready = bool(vr is not None and vr > 0 and _math.isfinite(vr))
+    missing = bool(p <= 0 or w <= 0 or fresh is False or
                    not _math.isfinite(p) or not _math.isfinite(w))
+    not_ready = bool(not missing and not vr_ready)
     basis = basis or V13_BASIS_CUM
     below, above = bool(not missing and p < w), bool(not missing and p > w)
-    red_cond = bool(below and vr is not None and vr >= red_r)
+    red_cond = bool(below and vr_ready and vr >= red_r)
     rm = max(0.0, _as_float(red_minutes, 0))
     level, hits, timer_start, timer_clear = LIGHT_GREEN, [], False, True
     if suspended:
@@ -2595,7 +2639,7 @@ def v13_volprice(cfg=None, *, price=None, vwap=None, vol_ratio=None,
         hits = ["非交易时段 / 午休：暂停盘中判定与推送，仅展示"]
     elif missing:
         level = LIGHT_YELLOW
-        hits = ["核心行情缺失（现价 / VWAP / 量比 / 行情新鲜度）→ 黄灯盲区防守，暂停所有空仓建仓；严禁用旧缓存冒充正常"]
+        hits = ["核心行情缺失（现价 / VWAP / 行情新鲜度）→ 黄灯盲区防守，暂停所有空仓建仓；严禁用旧缓存冒充正常"]
     elif red_cond:
         if rm >= persist:
             level = LIGHT_RED
@@ -2609,13 +2653,15 @@ def v13_volprice(cfg=None, *, price=None, vwap=None, vol_ratio=None,
             timer_start, timer_clear = True, False
     elif below:
         level = LIGHT_YELLOW
-        hits = ["价格 %.4f < VWAP %.4f 且 量比 %.2f < %.1f（涵盖 0.8~1.5 及 <0.8）→ 弱势阴跌黄灯"
-                % (p, w, vr, red_r)]
+        hits = ["价格 %.4f < VWAP %.4f 且 %s → 弱势阴跌黄灯"
+                % (p, w, ("量比 %.2f < %.1f（涵盖 0.8~1.5 及 <0.8）" % (vr, red_r)) if vr_ready
+                   else "量比数据未就绪（等待同时段比较口径，现价/VWAP 正常）")]
     elif above:
         level = LIGHT_GREEN
-        hits = ["价格 %.4f > VWAP %.4f 且 量比 %.2f %s → 绿灯（仍受涨幅>3%%防追高等其他风控约束）"
-                % (p, w, vr, ("< %.1f 缩量回踩/企稳" % green_r) if vr < green_r
-                   else "≥ %.1f 温和/放量走强" % green_r)]
+        hits = ["价格 %.4f > VWAP %.4f 且 %s → 绿灯（仍受涨幅>3%%防追高等其他风控约束）"
+                % (p, w, ("量比 %.2f %s" % (vr, ("< %.1f 缩量回踩/企稳" % green_r) if vr < green_r
+                                              else "≥ %.1f 温和/放量走强" % green_r)) if vr_ready
+                   else "量比数据未就绪，等待中；现价/VWAP 正常，不因量比暂缺暂停空仓建仓")]
     else:
         level = LIGHT_YELLOW
         hits = ["价格 %.4f == VWAP %.4f（临界态，按防守归黄灯）" % (p, w)]
@@ -2629,10 +2675,15 @@ def v13_volprice(cfg=None, *, price=None, vwap=None, vol_ratio=None,
         "block_entry": bool(level != LIGHT_GREEN or suspended),
         "block_t_buy": bool(level == LIGHT_RED),
     }
-    lines = ["现价 %.4f / VWAP %.4f（%s）｜ 当前量比 %.2f ｜ 口径：%s"
-             % (p, w, "站上" if above else "跌破" if below else "临界", vr or 0, basis),
+    lines = ["现价 %.4f / VWAP %.4f（%s）｜ 当前量比 %s ｜ 口径：%s"
+             % (p, w, "站上" if above else "跌破" if below else "临界",
+                ("%.2f" % vr) if vr_ready else "数据未就绪", basis),
              "🔴 红灯线 量比 ≥ %.1f 且连续 %.0f 分钟 ｜ 🟢 参考线 量比 < %.1f ｜ 红灯已连续 %.0f 分钟"
              % (red_r, persist, green_r, rm if red_cond else 0.0),
+             "量比状态：" + ("已就绪（同时段比较口径，%.2f）" % vr if vr_ready else
+                          "数据未就绪，等待中；现价/VWAP 正常，不因量比暂缺暂停空仓建仓"
+                          if not_ready else "核心行情缺失（现价/VWAP/行情新鲜度）"),
+             "最终触发原因：" + "；".join(hits),
              V13_VP_NOTE]
     return {"level": level, "red": level == LIGHT_RED, "yellow": level == LIGHT_YELLOW,
             "green": level == LIGHT_GREEN, "hits": hits, "reason": "；".join(hits),
@@ -2641,6 +2692,8 @@ def v13_volprice(cfg=None, *, price=None, vwap=None, vol_ratio=None,
             "timer_should_start": bool(timer_start and not suspended),
             "timer_should_clear": timer_clear, "persist": persist, "basis": basis,
             "control": ctrl, "suspended": suspended, "missing": missing,
+            "not_ready": not_ready, "vr_ready": vr_ready, "warmup": in_warmup,
+            "final_cause": "；".join(hits),
             "note": V13_VP_NOTE}
 
 
@@ -2858,3 +2911,89 @@ def v13_sell_rules(track=None, cfg=None):
             "notes": (["未绑定信号，按轨道一执行"] if note else []) +
                      ["结构止损（冻结线，跌破 10 分钟不收回）", "-3% 绝对底线强制清仓",
                       "+3%（震荡）/ +5%（上涨）止盈", "破 VWAP 移动止盈"]}
+
+
+# ══════════════════════════════════════════════════════════════════
+# v15：微信推送「有效决策时间」闸门（纯计算，不联网、不读写状态）
+#   Server酱每日仅 5 条，红黄绿灯 / 风控静默 / 状态变化一律不推微信；
+#   所有交易信号必须落在对应决策窗口内，否则只写网页 UI / 折叠日志。
+# ══════════════════════════════════════════════════════════════════
+PUSH_BUY_TYPES = frozenset({"buy_point"})            # 空仓建仓 13:30-14:50
+PUSH_T_FIRST_TYPES = frozenset({"t_buy"})            # 做T首动作 10:00-11:30
+PUSH_T_CLOSE_TYPES = frozenset({"t_sell"})           # 反T高抛 / 闭环平T
+PUSH_SELL_TYPES = frozenset({"take_profit", "stop_loss", "structure_stop",
+                             "time_stop", "absolute_stop"})
+PUSH_SYSTEM_CATEGORIES = frozenset({"system:blind"})  # 系统连续断连告警（每日最多 1 次）
+
+
+def signal_push_window(cfg=None, category="", *, now=None, empty_position=True):
+    """校验一条微信推送是否处在有效决策时间，返回统一裁决对象。
+
+    空仓建仓 13:30-14:50 ｜ 做T首动作 10:00-11:30 ｜ 闭环动作 13:00-14:50；
+    14:50 之后、午休、盘前、非交易日一律不得推送任何买入/禁止买入类通知；
+    已过 14:50 且空仓 → 当日信号引擎关闭，禁止再发任何交易提醒。
+    止盈/止损/清仓属保命卖出类，不受建仓窗口限制，但仍受非交易时段约束；
+    system:blind 为系统保命告警，仅由每日 1 次额度守护，不受交易窗口限制。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    now = now or now_cn()
+    cat = str(category or "")
+    typ = cat[7:] if cat.startswith("signal:") else cat
+    m = minutes_of(now)
+    buy_a = _hhmm(cfg.get("track1_entry_open", "13:30"))
+    buy_b = _hhmm(cfg.get("track1_entry_close", "14:50"))
+    t_a = _hhmm(cfg.get("t_entry_open", "10:00"))
+    t_b = _hhmm(cfg.get("t_entry_close", "11:30"))
+    c_a = _hhmm(cfg.get("t_close_open", "13:00"))
+    c_b = _hhmm(cfg.get("t_close_close", "14:50"))
+    ok_day, day_why = is_trading_day(now)
+    if typ in PUSH_BUY_TYPES:
+        kind, win = "buy", "%s-%s" % (cfg.get("track1_entry_open", "13:30"), cfg.get("track1_entry_close", "14:50"))
+    elif typ in PUSH_T_FIRST_TYPES:
+        kind, win = "t_first", "%s-%s" % (cfg.get("t_entry_open", "10:00"), cfg.get("t_entry_close", "11:30"))
+    elif typ in PUSH_T_CLOSE_TYPES:
+        kind, win = "t_close", "%s-%s（反T高抛同做T首动作窗口）" % (cfg.get("t_close_open", "13:00"), cfg.get("t_close_close", "14:50"))
+    elif typ in PUSH_SELL_TYPES:
+        kind, win = "sell", "连续竞价时段（止盈/止损/清仓保命类）"
+    elif cat in PUSH_SYSTEM_CATEGORIES:
+        kind, win = "system", "系统保命告警（每日最多 1 次）"
+    else:
+        kind, win = "unknown", "白名单外"
+    engine_closed = bool(m > buy_b and empty_position)
+
+    def deny(reason):
+        return {"allowed": False, "reason": reason, "kind": kind, "window": win,
+                "engine_closed": engine_closed, "minutes": m, "empty_position": bool(empty_position)}
+
+    def allow(reason):
+        return {"allowed": True, "reason": reason, "kind": kind, "window": win,
+                "engine_closed": engine_closed, "minutes": m, "empty_position": bool(empty_position)}
+
+    if cat in PUSH_SYSTEM_CATEGORIES:
+        return allow("系统连续断连告警：不受交易窗口限制，每日最多 1 次")
+    if not ok_day:
+        return deny("非交易日（%s），一律不得推送交易类通知" % day_why)
+    if m < 9 * 60 + 30:
+        return deny("盘前（9:30 前），一律不得推送交易类通知")
+    if 11 * 60 + 30 <= m < 13 * 60:
+        return deny("午休 11:30-13:00，一律不得推送交易类通知")
+    if m >= 15 * 60:
+        return deny("收盘后，一律不得推送交易类通知")
+    if engine_closed:
+        return deny("已过 %s 且空仓，当日信号引擎已关闭，禁止再发任何交易提醒"
+                    % cfg.get("track1_entry_close", "14:50"))
+    if kind == "unknown":
+        return deny("白名单外类别，仅 UI/日志")
+    if kind == "buy":
+        return allow("空仓建仓信号在有效决策时间 %s" % win) if buy_a <= m <= buy_b else \
+            deny("空仓建仓信号仅 %s 可推送（当前 %02d:%02d）" % (win, m // 60, m % 60))
+    if kind == "t_first":
+        return allow("做T首动作在有效决策时间 %s" % win) if t_a <= m <= t_b else \
+            deny("做T首动作仅 %s 可推送（当前 %02d:%02d）" % (win, m // 60, m % 60))
+    if kind == "t_close":
+        okwin = (t_a <= m <= t_b) or (c_a <= m <= c_b)
+        return allow("做T闭环/反T高抛在有效决策时间") if okwin else \
+            deny("闭环动作仅 %s-%s（反T高抛 %s-%s）可推送（当前 %02d:%02d）"
+                 % (cfg.get("t_close_open", "13:00"), cfg.get("t_close_close", "14:50"),
+                    cfg.get("t_entry_open", "10:00"), cfg.get("t_entry_close", "11:30"), m // 60, m % 60))
+    return allow("止盈/止损/清仓保命类，连续竞价时段内允许推送")

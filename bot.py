@@ -191,6 +191,7 @@ DEFAULTS = {
     "red_persist_minutes": 10,           # 红灯连续确认分钟数
     "vp_same_period_days": 5,            # 同时段比较基准天数
     "vp_rolling_minutes": 20,            # 滚动窗口分钟数
+    "vp_warmup_minutes": 5,              # 开盘量比未就绪宽限（9:30 起 N 分钟）
     "vp_shrink_ratio": 0.4,              # 轨道一：同时段缩量至基准 40% 以下
     # 三、时间 / 唯一轨道（缩量回踩低吸）
     "track1_entry_open": "13:30", "track1_entry_close": "14:50",
@@ -207,7 +208,7 @@ DEFAULTS = {
     "serverchan_daily_limit": 5,
     # 五、数据新鲜度
     "freshness_quote_seconds": 60, "freshness_overseas_seconds": 300,
-    "freshness_news_seconds": 1800,
+    "freshness_news_seconds": 10800,
     # 唯一轨道总开关
     "track_mode_enabled": 1,
 }
@@ -2055,7 +2056,11 @@ def sync_macro_light(cfg, store, traffic, prev=None, now=None):
     if cur not in rules.LIGHT_RANK:
         cur = rules.LIGHT_GREEN
     cons = tr.get("overseas_consensus") if isinstance(tr.get("overseas_consensus"), dict) else {}
-    reason = str(cons.get("reason") or card1.get("reason") or "")
+    # v15：状态切换日志与卡片1 同源，优先取 v13_macro 的「最终触发原因」，
+    # 避免卡片标题说新闻超时、底部状态切换日志却写「外围风险恶化」。
+    _m13 = tr.get("v13_macro") if isinstance(tr.get("v13_macro"), dict) else {}
+    reason = str((_m13.get("final_cause") if _m13 else "")
+                 or card1.get("reason") or cons.get("reason") or "")
     if prev is None:
         try:
             prev = store.get(MACRO_LIGHT_KEY, {}) or {}
@@ -3419,14 +3424,13 @@ PUSH_SIGNAL_TYPES = frozenset({
     "stop_loss", "structure_stop", "time_stop", "absolute_stop",
 })
 PUSH_STOP_TYPES = frozenset({"stop_loss", "structure_stop", "time_stop", "absolute_stop"})
-# v12.9 / v13：按用户最新口径，风控「状态变化」一律不推微信；
-#   仅保留「系统接口连续失败告警」+「首次高危风控静默」（各每日最多 1 次）。
+# v15：按用户最新口径，风控「状态变化」与「高危风控静默 / 今日禁止买入」彻底不推微信；
+#   白名单仅【实际可执行的买卖信号】+【系统连续断连告警（每日最多 1 次）】。
+#   红黄绿灯、风控静默、状态切换一律只在网页 UI 与折叠日志展示。
 PUSH_ALLOWED = frozenset(
-    {"signal:" + t for t in PUSH_SIGNAL_TYPES} |
-    {"system:blind", "risk:high_silence"})
-PUSH_DAILY_ONCE = frozenset({"system:blind", "risk:high_silence"})
-PUSH_CATEGORY_LABEL = {"system:blind": "系统断连/数据盲区",
-                       "risk:high_silence": "首次高危风控静默"}
+    {"signal:" + t for t in PUSH_SIGNAL_TYPES} | {"system:blind"})
+PUSH_DAILY_ONCE = frozenset({"system:blind"})
+PUSH_CATEGORY_LABEL = {"system:blind": "系统断连/数据盲区"}
 
 # 发送入口硬白名单（title 关键词）：闸门之外再加一道，防止任何模块绕过 push_guarded()
 PUSH_TITLE_KEYWORDS = frozenset({
@@ -3434,14 +3438,15 @@ PUSH_TITLE_KEYWORDS = frozenset({
     "波段止损", "结构止损", "结构破位止损", "时间止损",
     "绝对底线止损", "绝对止损", "系统断连/数据盲区",
     # v14 唯一轨道标签
-    "轨道一", "缩量回踩", "早段窗口", "尾盘窗口",
-    "高危风控静默", "量价弱势",
+    "轨道一", "缩量回踩", "早段窗口", "尾盘窗口", "量价弱势",
 })
 # 明确禁止的关键词：命中即拒绝（日报 / 播报 / 扫描 / 风控状态变化 / 降级等）
 PUSH_TITLE_DENY = frozenset({
     "盘前宏观", "日报", "早盘播报", "新闻扫描", "情绪扫描", "盘中状态",
     "静默通知", "状态同步", "风控状态变化", "状态变化", "红灯", "黄灯",
     "数据源降级", "宏观情绪", "场景切换", "降级告警",
+    # v15：风控静默 / 禁止买入类通知彻底不推微信，仅网页 UI 与折叠日志
+    "高危风控静默", "高危静默", "风控静默", "今日禁止买入", "禁止买入",
 })
 
 
@@ -3460,12 +3465,14 @@ def push_whitelist_allows(title, category=None):
 
 
 PUSH_NOTE = (
-    "📵 微信推送硬性白名单（v14）：Server酱每日仅 5 条免费额度，"
-    "仅【买卖信号：空仓建仓/做T/止盈/止损】、【首次高危风控静默（每日 1 次）】"
-    "与【系统接口连续失败告警（连续 3 次，每日 1 次）】允许推送；"
-    "同一信号 30 分钟冷却，每日 ≤5 条，达上限仅本地记录不调用 API；"
-    "盘前宏观日报、早盘播报、新闻/情绪扫描、盘中状态同步、风控状态变化、"
-    "场景状态切换、数据源降级一律仅写网页 UI 或日志，严禁调用微信推送。"
+    "📵 微信推送硬性白名单（v15）：Server酱每日仅 5 条免费额度，"
+    "仅【实际可执行的买入信号（空仓建仓）】【做T信号（正T低吸/反T高抛/闭环平T）】"
+    "【止盈/止损/清仓信号】与【系统连续断连告警（连续 3 次，每日最多 1 次）】允许推送；"
+    "所有信号必须校验有效决策时间：空仓建仓 13:30-14:50、做T首动作 10:00-11:30、"
+    "闭环动作 13:00-14:50；14:50 后 / 午休 / 盘前 / 非交易日一律不推买入或禁止买入类通知；"
+    "已过 14:50 且空仓直接关闭当日信号引擎；同一信号 30 分钟冷却，每日 ≤5 条；"
+    "红灯/黄灯/高危风控静默/风控状态变化/盘前日报/新闻扫描一律仅写网页 UI 或日志，"
+    "严禁调用微信推送。"
 )
 
 
@@ -3488,16 +3495,29 @@ def push_budget_state(store, cfg=None, now=None):
 
 
 def push_guarded(cfg, store, category, title, desp, *, now=None, is_stop=False,
-                 cooldown_key=None, daily_once=None):
-    """唯一推送闸门：白名单 → 30 分钟冷却 → 当日 5 条额度 → push()。
+                 cooldown_key=None, daily_once=None, enforce_time=False,
+                 empty_position=None):
+    """唯一推送闸门：白名单 → 有效决策时间 → 30 分钟冷却 → 当日 5 条额度 → push()。
 
     返回 (ok, reason)。ok=False 时调用方必须释放 SignalGuard 的 pending 锁。
     额度/冷却持久化到 Supabase KV，云端休眠、多实例、页面每 3 秒重绘都绕不过。
+    enforce_time=True（run_once 产品链路）时强制按 signal_push_window() 校验决策时间。
     """
     now = now or now_cn()
     cfg = cfg or {}
     if category not in PUSH_ALLOWED:
         return False, "白名单外，仅 UI/日志（不占微信额度）"
+    if enforce_time:
+        if empty_position is None:
+            try:
+                _pos = store.get("position", {}) or {}
+                empty_position = not (safe_float((_pos or {}).get("qty"), 0) > 0)
+            except Exception:
+                empty_position = True
+        _win = rules.signal_push_window(cfg, category, now=now,
+                                        empty_position=bool(empty_position))
+        if not _win["allowed"]:
+            return False, "非有效决策时间（%s）：仅 UI/日志，不占微信额度" % _win["reason"]
     if category.startswith("signal:") and category[7:] in PUSH_STOP_TYPES:
         is_stop = True
     if daily_once is None:
@@ -3739,9 +3759,9 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         else:
             _v13 = {}
         if ohigh["fired"]:
-            # v12.7：不再单独推「外围极端暴跌」通知，统一收敛为总控裁决后的
-            # 【高危风控静默】一条（当天仅 1 次，红灯持续不重复）。
-            res["messages"].append("外围红灯首次触发：【高危风控静默】由总控裁决统一发送（当天仅 1 次）")
+            # v15：不再单独推「外围极端暴跌」/「高危风控静默」通知，
+            # 红灯与静默状态统一只写网页 UI 与折叠日志，绝不占用微信额度。
+            res["messages"].append("外围红灯首次触发：仅写网页 UI / 折叠日志，已取消微信推送")
         res["overseas"] = {"level": ohigh["tier"]["level"], "label": ohigh["tier"]["label"],
                            "reason": ohigh["tier"]["reason"], "high": ohigh["tier"]["high"],
                            "degrade": ohigh["tier"]["degrade"], "locked": ohigh["locked"],
@@ -3785,6 +3805,16 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                             "overseas_reason": ohigh["tier"]["reason"]}
         pos = store.get("position", {}) or {}
         pos = pos if isinstance(pos, dict) else {}
+        # ── v15：已过 14:50 且空仓 → 当日信号引擎关闭，禁止再发任何交易提醒 ──
+        _empty_pos = not (safe_float(pos.get("qty"), 0) > 0)
+        _engine = rules.signal_push_window(cfg, "signal:buy_point", now=now,
+                                           empty_position=_empty_pos)
+        _engine_closed = bool(_engine["engine_closed"])
+        res["signal_engine"] = {"closed": _engine_closed, "empty_position": _empty_pos,
+                                "reason": _engine["reason"], "window": _engine["window"]}
+        if _engine_closed:
+            res["messages"].append("当日信号引擎已关闭：" + _engine["reason"] +
+                                   "；红黄绿灯与静默状态仅网页 UI / 折叠日志展示")
         state = store.snapshot()
         ev = evaluate(snap, minutes, pos, cfg, rules.decide_phase(state, cfg, now), now,
                       market_context=mctx)
@@ -3837,7 +3867,7 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         _fund_outflow = (bool((_tr0.get("v13_volprice") or {}).get("red")) or
                          any(("净流出" in h or "坚决出逃" in h) for h in _fund_hits))
         _blocked = bool((_tr0.get("control") or {}).get("block_buy_point"))
-        # ①【首次高危风控静默】v13：风控「状态变化」仍不推微信，仅当日首次高危静默发 1 条
+        # ①【高危风控静默】v15：彻底删除微信推送，仅落库供网页 UI / 折叠日志只读展示
         if _blocked and (_ov_extreme or _fund_outflow):
             t_h, d_h = render_high_silence(cfg, _tr0, snap, now)
             try:
@@ -3845,10 +3875,9 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
                                              "title": t_h, "desp": d_h, "ui_only": True})
             except Exception:
                 pass
-            _okh, _whyh = push_guarded(cfg, store, "risk:high_silence", t_h, d_h, now=now)
-            res["messages"].append("【首次高危风控静默】" +
-                                   ("已推送（每日最多 1 次）" if _okh else "仅 UI/日志：" + _whyh))
-        # ②【系统断连/数据盲区】：外围/资金流接口连续失败 3 次才发 1 次
+            res["messages"].append("【高危风控静默 / 今日禁止买入】仅网页 UI 与折叠日志展示，"
+                                   "已彻底取消微信推送（不占 Server酱 5 条额度）")
+        # ②【系统断连/数据盲区】：外围/资金流接口连续失败 3 次才发 1 次（每日最多 1 次）
         maybe_push_blind(cfg, store, bool(_tr0.get("data_blind")), now=now, res=res,
                          detail=str(_tr0.get("overseas_failed") or "")[:100])
         # 精简正文的「核心辅助」：外围红灯状态（用户示例：外围红灯已解除）
@@ -3874,6 +3903,9 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
         res["messages"].append("规则判定：" + (r["phase_reason"] or ""))
         for s in r["band"] + r["t"]:
             t = str(s.get("type") or "")
+            if _engine_closed:
+                res["messages"].append("%s 跳过：已过 14:50 且空仓，当日信号引擎已关闭" % t)
+                continue
             is_t = t in rules.T_SIGNALS
             # v12.6 低位博弈：当日仅允许触发一次（专用 daily 锁）
             _low_bet = bool(s.get("low_bet"))
@@ -3945,7 +3977,8 @@ def run_once(cfg=None, force=False, trigger="scheduler", *, store=None, now=None
             extra = {"time": now.strftime("%H:%M"), "price": snap.get("price"),
                      "qty": int(safe_float(met.get("suggest_qty"))), "type": t}
             _ok, _why = push_guarded(cfg, store, "signal:" + t, title, desp,
-                                     now=now, cooldown_key="signal:" + t)
+                                     now=now, cooldown_key="signal:" + t,
+                                     enforce_time=True, empty_position=_empty_pos)
             if _ok:
                 (g.mark_daily_sent if (is_t or _low_bet) else g.mark_sent)(
                     "low_bet" if _low_bet else t, tk, extra)
@@ -4171,7 +4204,8 @@ def same_period_vol_ratio(cfg, minutes=None, snap=None, now=None):
         out["notes"].append("采用口径 B（同时段滚动）：近%d分钟滚动均量 %.0f / 过去%d日同窗口均量 %.0f = 量比 %.2f"
                             % (roll_n, out["rolling"], len(base_rolls), br, out["vol_ratio"]))
     else:
-        out["notes"].append("同时段历史样本不足，量比不可得 → 量价黄灯盲区防守")
+        out["notes"].append("同时段历史样本不足，量比数据未就绪，等待下一轮；"
+                            "现价/VWAP 正常时不按核心行情缺失黄灯，不因量比暂缺暂停空仓建仓")
     if out["vol_ratio"] is not None:
         out["shrink_ratio"] = out["vol_ratio"]
         out["shrink_ok"] = out["vol_ratio"] < shrink_r
@@ -4181,7 +4215,13 @@ def same_period_vol_ratio(cfg, minutes=None, snap=None, now=None):
 
 
 def data_freshness(cfg, *, snap=None, ov=None, sent=None, now=None):
-    """行情 > 60 秒、外围 > 5 分钟、新闻 > 30 分钟视为缺失。"""
+    """行情 > 60 秒、外围 > 5 分钟、新闻 > 180 分钟（3 小时）视为缺失。
+
+    v15 修复新闻情绪超时误黄灯：
+      国内新闻 / 新闻联播不是分钟级数据，交易时段内最近有效情绪缓存有效期延长至 180 分钟；
+      非交易时段不因新闻未更新亮黄灯；只有真正的接口失败 / 返回空 / 异常才按「未知」处理。
+      沿用最近有效情绪时明确写「沿用最近有效情绪，缓存 XX 分钟」，不再写「获取失败/超30分钟」。
+    """
     cfg = cfg if isinstance(cfg, dict) else {}
     now = now or now_cn()
     ts = now.timestamp()
@@ -4192,16 +4232,42 @@ def data_freshness(cfg, *, snap=None, ov=None, sent=None, now=None):
     n_age = ts - safe_float(sent.get("at_ts"), ts)
     q_lim = safe_float(cfg.get("freshness_quote_seconds", 60), 60)
     o_lim = safe_float(cfg.get("freshness_overseas_seconds", 300), 300)
-    n_lim = safe_float(cfg.get("freshness_news_seconds", 1800), 1800)
+    n_lim = safe_float(cfg.get("freshness_news_seconds", 10800), 10800)
     quote = bool(snap.get("price") and not snap.get("stale") and q_age <= q_lim)
     overseas = bool(live and o_age <= o_lim)
-    news = bool(sent.get("score") is not None and n_age <= n_lim)
+    n_score = sent.get("score")
+    # 真正的接口失败 / 返回空 / 异常 → 才按未知处理
+    n_failed = bool(sent.get("failed") or sent.get("error") or sent.get("fetch_failed"))
+    unknown = bool(n_score is None or n_failed)
+    susp, sus_why = rules.v13_suspended(now, cfg)
+    reused = False
+    if unknown:
+        news = False
+        state = "unknown"
+        news_reason = "新闻情绪接口失败/返回空/异常，按未知处理（黄灯盲区防守）"
+    elif susp:
+        news, reused, state = True, True, "reused"
+        news_reason = ("非交易时段（%s），不因新闻未更新亮黄灯；沿用最近有效情绪，缓存 %d 分钟"
+                       % (sus_why, int(max(0, n_age) / 60)))
+    elif n_age <= n_lim:
+        news, state = True, "ok"
+        reused = bool(n_age > 1800)
+        news_reason = ("沿用最近有效情绪 %+.2f，缓存 %d 分钟（有效期 %d 分钟）"
+                       % (safe_float(n_score), int(max(0, n_age) / 60), int(n_lim / 60))
+                       if reused else "新闻情绪数据新鲜（%.0fs / %ds）" % (n_age, n_lim))
+    else:
+        news, state = False, "timeout"
+        news_reason = ("新闻情绪数据超时/未知（缓存 %d 分钟 > %d 分钟），按未知处理，黄灯盲区防守"
+                       % (int(max(0, n_age) / 60), int(n_lim / 60)))
     notes = ["行情新鲜度 %.0fs/%ds → %s" % (q_age, q_lim, "正常" if quote else "缺失"),
              "外围新鲜度 %.0fs/%ds → %s" % (o_age, o_lim, "正常" if overseas else "缺失"),
-             "新闻新鲜度 %.0fs/%ds → %s" % (n_age, n_lim, "正常" if news else "缺失（按未知，黄灯，不单独一票否决）")]
+             "新闻新鲜度 %.0fs/%ds → %s" % (n_age, n_lim, news_reason)]
     return {"quote": quote, "overseas": overseas, "news": news,
             "quote_age": q_age, "overseas_age": o_age, "news_age": n_age,
             "limits": {"quote": q_lim, "overseas": o_lim, "news": n_lim},
+            "news_unknown": not news, "news_state": state, "news_reused": reused,
+            "news_reason": news_reason, "news_score": safe_float(n_score) if n_score is not None else None,
+            "suspended": susp, "suspend_reason": sus_why,
             "notes": notes}
 
 
@@ -4309,6 +4375,7 @@ def fetch_volprice(cfg, snap=None, minutes=None, store=None, now=None, fresh=Non
         pass
     vp.update({"same_period": sp, "timer": timer, "phase": phase,
                "quote_fresh": quote_fresh, "fresh": fresh,
+               "not_ready": bool(vp.get("not_ready")), "vr_ready": bool(vp.get("vr_ready")),
                "basis": sp.get("basis"), "basis_key": sp.get("basis_key"),
                "updated_at": iso_cn(now)})
     return vp
